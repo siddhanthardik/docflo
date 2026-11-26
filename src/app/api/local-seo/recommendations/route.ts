@@ -1,135 +1,27 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getSessionData } from "@/lib/session";
-import { AIAgentsService } from "@/services/ai-agents.service";
 import { LocalSeoOpportunityService } from "@/services/local-seo-opportunity.service";
 
-export async function generateAlgorithmicTasks(doctorId: string, gbpAccountId: string) {
-  const [doctor, account, agentConfig] = await Promise.all([
-    prisma.doctor.findUnique({
-      where: { id: doctorId },
-      select: { specialty: true, name: true, clinicName: true, city: true }
-    }),
-    prisma.gbpAccount.findUnique({
-      where: { id: gbpAccountId }
-    }),
-    prisma.aIAgentConfig.findFirst({
+async function resolveGbpAccount(doctorId: string, locationId?: string | null) {
+  if (locationId) {
+    const matched = await prisma.gbpAccount.findFirst({
       where: {
         doctorId,
         OR: [
-          { agentType: "LOCAL_SEO" },
-          { agentType: "LOCAL_SEO_COPILOT" },
-          { agentType: "RANKING" }
-        ]
-      }
-    })
-  ]);
-
-  if (!account) return [];
-
-  const profileSnap = await prisma.profileSnapshot.findFirst({
-    where: { gbpAccountId: account.id },
-    orderBy: { date: 'desc' }
-  });
-
-  const competitorSnap = await prisma.competitorSnapshot.findFirst({
-    where: { gbpAccountId: account.id },
-    orderBy: { date: 'desc' }
-  });
-
-  const insights = (account.insightsData as any) || {};
-  const profileData = (profileSnap?.json as any) || {};
-  const competitors = (competitorSnap?.json as any[]) || [];
-
-  const config = (agentConfig?.config as any) || {};
-  const focusStrategy = config.focus || "all";
-  const userKeywords = config.keywords
-    ? config.keywords.split(",").map((k: string) => k.trim()).filter(Boolean)
-    : [];
-
-  const primaryCategory = profileData.primaryCategory || insights.primaryCategory || doctor?.specialty || "Medical Clinic";
-
-  // Unanswered reviews count
-  const unansweredCount = await prisma.review.count({
-    where: { doctorId, responded: false }
-  });
-
-  // Total reviews count & competitor gap
-  const totalReviews = await prisma.review.count({
-    where: { doctorId }
-  });
-
-  const topCompetitor = competitors.filter(c => !c.isYou).sort((a, b) => (b.reviewCount || 0) - (a.reviewCount || 0))[0];
-  const compReviewGap = topCompetitor ? Math.max(0, (topCompetitor.reviewCount || 0) - totalReviews) : 0;
-
-  const tasks: Array<{
-    category: string;
-    title: string;
-    description: string;
-    priority: "HIGH" | "MEDIUM" | "LOW";
-    impact: string;
-  }> = [];
-
-  // 1. Unanswered Reviews
-  if (unansweredCount > 0) {
-    tasks.push({
-      category: "REVIEWS",
-      title: `Reply to ${unansweredCount} unanswered patient review${unansweredCount > 1 ? 's' : ''}`,
-      description: `You have ${unansweredCount} patient review${unansweredCount > 1 ? 's' : ''} awaiting response on Google. Timely responses show attentiveness and improve your local profile engagement.`,
-      priority: unansweredCount >= 5 ? "HIGH" : "MEDIUM",
-      impact: "Builds patient trust & improves profile engagement",
+          { id: locationId },
+          { locationId },
+          { locationName: locationId },
+        ],
+      },
     });
+    if (matched) return matched;
   }
 
-  // 2. Competitor Review Count Gap
-  if (compReviewGap > 20) {
-    tasks.push({
-      category: "REVIEWS",
-      title: "Request reviews from recent patients",
-      description: `Top nearby clinic (${topCompetitor?.name || 'Nearby Clinic'}) has ${topCompetitor?.reviewCount} reviews compared to your ${totalReviews}. Request reviews from satisfied patients after consultations to close the gap.`,
-      priority: compReviewGap > 100 ? "HIGH" : "MEDIUM",
-      impact: "Strengthens search prominence in local map results",
-    });
-  }
-
-  // 3. Weekly Google Update
-  const targetPostKeyword = userKeywords[0] || primaryCategory;
-  tasks.push({
-    category: "CONTENT",
-    title: `Publish a Google update about "${targetPostKeyword}"`,
-    description: `Sharing regular clinic announcements or health advice keeps your Google profile active and signals to local patients that your practice is open and engaged.`,
-    priority: focusStrategy === "relevancy" ? "HIGH" : "LOW",
-    impact: "Maintains an active presence on Google Maps",
+  return prisma.gbpAccount.findFirst({
+    where: { doctorId },
+    orderBy: { updatedAt: "desc" },
   });
-
-  // 4. Custom Target Keyword Optimization
-  if (userKeywords.length > 1) {
-    const additionalKeywords = userKeywords.slice(1, 3).join(", ");
-    tasks.push({
-      category: "PROFILE",
-      title: `Focus updates on "${additionalKeywords}"`,
-      description: `Incorporate mentions of ${additionalKeywords} in your Google Updates and patient reviews to rank higher for these common patient inquiries.`,
-      priority: focusStrategy === "relevancy" ? "HIGH" : "MEDIUM",
-      impact: "Improves relevance for target patient searches",
-    });
-  }
-
-  // Adjust priorities based on focus strategy
-  if (focusStrategy === "prominence") {
-    tasks.forEach(t => {
-      if (t.category === "REVIEWS") {
-        t.priority = "HIGH";
-      }
-    });
-  } else if (focusStrategy === "relevancy") {
-    tasks.forEach(t => {
-      if (t.category === "PROFILE" || t.category === "CONTENT") {
-        t.priority = "HIGH";
-      }
-    });
-  }
-
-  return tasks;
 }
 
 export async function GET(req: Request) {
@@ -140,26 +32,7 @@ export async function GET(req: Request) {
     const url = new URL(req.url);
     const locationId = url.searchParams.get("locationId");
 
-    let gbpAccount;
-    if (locationId) {
-      gbpAccount = await prisma.gbpAccount.findFirst({
-        where: {
-          doctorId: session.doctorId,
-          OR: [
-            { id: locationId },
-            { locationId: locationId },
-            { locationName: locationId }
-          ]
-        }
-      });
-    }
-    
-    if (!gbpAccount) {
-      gbpAccount = await prisma.gbpAccount.findFirst({
-        where: { doctorId: session.doctorId },
-        orderBy: { updatedAt: 'desc' }
-      });
-    }
+    const gbpAccount = await resolveGbpAccount(session.doctorId, locationId);
 
     if (!gbpAccount) {
       return NextResponse.json({ recommendations: [] });
@@ -173,11 +46,48 @@ export async function GET(req: Request) {
       ]
     });
 
-    // Auto-generate initial recommendations using opportunity engine if 0 tasks exist
-    if (recommendations.length === 0) {
+    // Auto-reconcile if no recommendations exist yet, or if snapshots updated since last reconciliation
+    let shouldReconcile = recommendations.length === 0;
+    if (!shouldReconcile) {
+      const latestRecUpdatedAt = Math.max(
+        ...recommendations.map((r) => new Date(r.updatedAt).getTime()).filter(Number.isFinite)
+      );
+      const [latestGrid, latestComp, latestPost] = await Promise.all([
+        prisma.searchGridSnapshot.findFirst({
+          where: { gbpAccountId: gbpAccount.id },
+          orderBy: { date: "desc" },
+          select: { date: true },
+        }),
+        prisma.competitorSnapshot.findFirst({
+          where: { gbpAccountId: gbpAccount.id },
+          orderBy: { date: "desc" },
+          select: { date: true },
+        }),
+        prisma.gbpPostSnapshot.findFirst({
+          where: { gbpAccountId: gbpAccount.id },
+          orderBy: { date: "desc" },
+          select: { date: true },
+        }),
+      ]);
+      const latestSnapMs = Math.max(
+        latestGrid?.date ? new Date(latestGrid.date).getTime() : 0,
+        latestComp?.date ? new Date(latestComp.date).getTime() : 0,
+        latestPost?.date ? new Date(latestPost.date).getTime() : 0
+      );
+      if (latestSnapMs > latestRecUpdatedAt) {
+        shouldReconcile = true;
+      }
+    }
+
+    if (shouldReconcile) {
+      const doctor = await prisma.doctor.findUnique({
+        where: { id: session.doctorId },
+        select: { specialty: true },
+      });
       const evalContext = {
         doctorId: session.doctorId,
         gbpAccountId: gbpAccount.id,
+        doctorSpecialty: doctor?.specialty ?? null,
       };
       const initialOpps = await LocalSeoOpportunityService.evaluateAll(evalContext);
       const result = await LocalSeoOpportunityService.reconcileOpportunities(evalContext, initialOpps);
@@ -197,29 +107,25 @@ export async function POST(req: Request) {
     if (!session || !session.doctorId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     const doctorId = session.doctorId;
 
-    const body = await req.json();
+    const body = await req.json().catch(() => ({}));
     const { locationId } = body;
 
-    let gbpAccount;
-    if (locationId) {
-      gbpAccount = await prisma.gbpAccount.findFirst({
-        where: { doctorId, id: locationId }
-      });
-    } else {
-      gbpAccount = await prisma.gbpAccount.findFirst({
-        where: { doctorId },
-        orderBy: { updatedAt: 'desc' }
-      });
-    }
+    const gbpAccount = await resolveGbpAccount(doctorId, locationId);
 
     if (!gbpAccount) {
       return NextResponse.json({ error: "No GBP Account found" }, { status: 404 });
     }
 
+    const doctor = await prisma.doctor.findUnique({
+      where: { id: doctorId },
+      select: { specialty: true },
+    });
+
     // Evaluate all growth opportunities across ranking, grid, competitors, reviews, and content
     const evalContext = {
       doctorId,
       gbpAccountId: gbpAccount.id,
+      doctorSpecialty: doctor?.specialty ?? null,
     };
     const freshOpps = await LocalSeoOpportunityService.evaluateAll(evalContext);
 

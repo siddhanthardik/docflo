@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import { useLocationContext } from "@/contexts/LocationContext";
 import { useLocalSeoModule } from "@/hooks/use-local-seo";
@@ -31,13 +32,37 @@ const TABS: { id: Tab; label: string; icon: React.ReactNode }[] = [
   { id: "recommendations", label: "Recommendations", icon: <Sparkles className="w-4 h-4" /> },
 ];
 
+const VALID_TABS: Tab[] = ["overview", "rank-tracker", "competitors", "profile-health", "recommendations"];
+
 // ── Main Dashboard ──────────────────────────────────────────────────────────
 export function LocalSeoDashboard() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
   const { connected, activeLocationId, isLoading: contextLoading } = useLocationContext();
   const [runningAnalysis, setRunningAnalysis] = useState(false);
   const [autoSyncing, setAutoSyncing] = useState(false);
   const [syncNeedsReconnect, setSyncNeedsReconnect] = useState(false);
-  const [activeTab, setActiveTab] = useState<Tab>("overview");
+  const urlTab = searchParams.get("tab") as Tab | null;
+  const initialTab: Tab = urlTab && VALID_TABS.includes(urlTab) ? urlTab : "overview";
+  const [activeTab, setActiveTab] = useState<Tab>(initialTab);
+
+  useEffect(() => {
+    const paramTab = searchParams.get("tab") as Tab | null;
+    if (paramTab && VALID_TABS.includes(paramTab)) {
+      setActiveTab(paramTab);
+    }
+  }, [searchParams]);
+
+  const handleSelectTab = useCallback((tab: Tab) => {
+    setActiveTab(tab);
+    const params = new URLSearchParams(searchParams.toString());
+    params.set("tab", tab);
+    if (tab !== "rank-tracker") {
+      params.delete("keyword");
+      params.delete("view");
+    }
+    router.replace(`/local-seo?${params.toString()}`, { scroll: false });
+  }, [router, searchParams]);
 
   const { data: overviewData, isLoading: overviewLoading, refetch: refetchOverview, lastUpdated } = useLocalSeoModule<any>("overview");
   const { data: visibilityScoreData } = useLocalSeoModule<any>("visibility-score");
@@ -256,7 +281,7 @@ export function LocalSeoDashboard() {
           <button
             key={tab.id}
             type="button"
-            onClick={() => setActiveTab(tab.id)}
+            onClick={() => handleSelectTab(tab.id)}
             className={`
               inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-medium whitespace-nowrap transition-all cursor-pointer border
               ${activeTab === tab.id
@@ -283,7 +308,7 @@ export function LocalSeoDashboard() {
             keywordData={keywordData}
             postData={postData}
             servicesData={servicesData}
-            onNavigateTab={(tab) => setActiveTab(tab)}
+            onNavigateTab={(tab) => handleSelectTab(tab)}
           />
         </LocalSeoErrorBoundary>
       )}
@@ -337,7 +362,7 @@ export function LocalSeoDashboard() {
       {/* ── RECOMMENDATIONS TAB ── */}
       {activeTab === "recommendations" && (
         <LocalSeoErrorBoundary tabName="Recommendations">
-          <RecommendationsList onNavigateTab={(tab) => setActiveTab(tab)} />
+          <RecommendationsList onNavigateTab={(tab) => handleSelectTab(tab)} />
         </LocalSeoErrorBoundary>
       )}
     </div>

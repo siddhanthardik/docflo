@@ -90,6 +90,74 @@ export interface ReconciliationResult {
 export const MAX_ACTIVE_OPPORTUNITIES = 6;
 export const MAX_CATEGORY_OPPORTUNITIES = 2;
 
+const HOSPITAL_NAME_PATTERN =
+  /\b(hospital|hospitals|medical\s+cent(?:re|er)|nursing\s+home|multispecialty|multi-specialty|medicity|polyclinic)\b/i;
+
+const DISTINCT_SPECIALTY_PATTERNS: Array<{ key: string; pattern: RegExp }> = [
+  { key: "pediatric", pattern: /\b(pediatric|pediatrician|paediatric|paediatrician|child\s+specialist|neonatolog)\b/i },
+  { key: "gynecolog", pattern: /\b(gynecolog|gynaecolog|obstetric|ivf|fertility)\b/i },
+  { key: "general_surgeon", pattern: /\b(general\s+surgeon|bariatric|laparoscop)\b/i },
+  { key: "dental", pattern: /\b(dentist|dental|orthodont|endodont|implantolog)\b/i },
+  { key: "dermatolog", pattern: /\b(dermatolog|skin\s+clinic|cosmetolog|tricholog)\b/i },
+  { key: "orthopedic", pattern: /\b(orthopedic|orthopaedic|joint\s+replacement|spine\s+surgeon)\b/i },
+  { key: "cardiolog", pattern: /\b(cardiolog|heart\s+clinic)\b/i },
+  { key: "ophthalmolog", pattern: /\b(ophthalmolog|eye\s+clinic|eye\s+care|lasik|retina)\b/i },
+  { key: "ent", pattern: /\b(ent\s+specialist|otolaryngolog|ear\s+nose\s+throat)\b/i },
+  { key: "psychiatr", pattern: /\b(psychiatr|psycholog|mental\s+health)\b/i },
+  { key: "urolog", pattern: /\b(urolog|androlog)\b/i },
+  { key: "neurolog", pattern: /\b(neurolog|neurosurg)\b/i },
+  { key: "oncolog", pattern: /\b(oncolog|cancer\s+center)\b/i },
+  { key: "physiotherap", pattern: /\b(physiotherap|physio\s+clinic|chiropract)\b/i },
+  { key: "veterinar", pattern: /\b(veterinar|pet\s+clinic|animal\s+hospital)\b/i },
+];
+
+/**
+ * Filters out hospitals/institutions and clearly unrelated medical specialties
+ * so Competitor Intelligence opportunities stay anchored to Direct Specialty Peers.
+ */
+export function isCompatibleSpecialtyPeer(
+  comp: any,
+  doctorSpecialty?: string | null
+): boolean {
+  if (!comp || typeof comp !== "object") return false;
+  if (comp.isHospital === true || comp.profileType === "hospital") return false;
+
+  const compName = (comp.name || "").toString();
+  if (comp.profileType !== "doctor" && HOSPITAL_NAME_PATTERN.test(compName)) {
+    return false;
+  }
+
+  const normalizedSpec = (doctorSpecialty || "").trim().toLowerCase();
+  if (!normalizedSpec || normalizedSpec === "medical clinic" || normalizedSpec === "doctor") {
+    return true;
+  }
+
+  const doctorKeys = DISTINCT_SPECIALTY_PATTERNS.filter((s) => s.pattern.test(normalizedSpec)).map(
+    (s) => s.key
+  );
+  if (doctorKeys.length === 0) {
+    return true;
+  }
+
+  const compText = [
+    compName,
+    comp.primaryCategory,
+    ...(Array.isArray(comp.types) ? comp.types : []),
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const compKeys = DISTINCT_SPECIALTY_PATTERNS.filter((s) => s.pattern.test(compText)).map(
+    (s) => s.key
+  );
+  if (compKeys.length === 0) {
+    return true;
+  }
+
+  // Keep if at least one specialty key matches the doctor's specialty
+  return compKeys.some((k) => doctorKeys.includes(k));
+}
+
 export interface UsableGridCell {
   row: number;
   col: number;
@@ -448,14 +516,14 @@ export class LocalSeoOpportunityService {
         category: "RANKING",
         type: "STRIKING_DISTANCE",
         entityKey: `keyword:${normalizedKeyword}`,
-        title: `Evaluate striking-distance keyword '${rawKeyword}'`,
-        summary: `Observed at center rank #${observedRank} in latest search grid.`,
+        title: `Improve "${rawKeyword}" from #${observedRank} into top 3`,
+        summary: `Your clinic currently ranks #${observedRank} at the center pin for "${rawKeyword}".`,
         evidence: {
           metric: "Observed Grid Rank Position",
           observedValue: `#${observedRank}`,
           benchmark: "Positions #1–#3",
-          context: `Keyword '${rawKeyword}' was observed at center rank #${observedRank} in the latest ${gridSize}x${gridSize} search grid scan${impressionNote}.`,
-          source: impressions !== null ? "SearchGridSnapshot + GbpKeywordSnapshot" : "SearchGridSnapshot",
+          context: `Observed at center rank #${observedRank} in the latest ${gridSize}x${gridSize} search grid scan${impressionNote}.`,
+          source: impressions !== null ? "Google Places Search Grid & Search Impressions" : "Google Places Search Grid",
         },
         opportunity: `Keyword '${rawKeyword}' was observed at center rank #${observedRank} (positions #4–#8) in the latest grid scan and may warrant review in Rank Tracker.`,
         suggestedActions,
@@ -567,14 +635,14 @@ export class LocalSeoOpportunityService {
         category: "SEARCH_GRID",
         type: "WEAK_GEOGRAPHIC_VISIBILITY",
         entityKey: `grid:${normalizedKeyword}`,
-        title: `Address geographic visibility drop in perimeter grid (${weakPct}% weak cells)`,
-        summary: `${weakCells.length} of ${usableCells.length} grid cells rank >10 or no result.`,
+        title: `Improve visibility for "${rawKeyword}" (${weakPct}% weak grid cells)`,
+        summary: `${weakCells.length} of ${usableCells.length} locations in your ${approxRadiusKm} grid rank outside the top 10.`,
         evidence: {
           metric: "Geographic Weak-Cell Ratio",
           observedValue: `${weakCells.length}/${usableCells.length} cells (${weakPct}%)`,
           benchmark: "< 40% weak cells",
-          context: `${weakCells.length} of ${usableCells.length} usable grid cells recorded rank >10 or no result across the ${approxRadiusKm} grid for '${rawKeyword}'.`,
-          source: "SearchGridSnapshot",
+          context: `Across the ${approxRadiusKm} grid for '${rawKeyword}', ${weakCells.length} coordinates ranked >10 or did not appear.`,
+          source: "Google Places Search Grid",
         },
         opportunity: `${weakPct}% of usable scanned grid coordinates for '${rawKeyword}' meet the weak-cell criteria (rank >10 or no result).`,
         suggestedActions,
@@ -653,9 +721,18 @@ export class LocalSeoOpportunityService {
       }
     }
 
-    // Fallback: If not found in snapshot items, check context.doctorReviews
+    // Fallback: If not found in snapshot items, check context.doctorReviews or prisma.review.count
     if (clinicReviewCount === null && Array.isArray(context.doctorReviews)) {
       clinicReviewCount = context.doctorReviews.length;
+    }
+    if (clinicReviewCount === null && context.doctorId && typeof (prisma as any)?.review?.count === "function") {
+      try {
+        clinicReviewCount = await prisma.review.count({
+          where: { doctorId: context.doctorId },
+        });
+      } catch {
+        clinicReviewCount = null;
+      }
     }
 
     // If clinic review count cannot be reliably determined from snapshot or reviews array,
@@ -670,6 +747,7 @@ export class LocalSeoOpportunityService {
     for (const comp of items) {
       if (!comp || typeof comp !== "object") continue;
       if (comp.isYou === true || comp.id === "you") continue;
+      if (!isCompatibleSpecialtyPeer(comp, context.doctorSpecialty)) continue;
 
       const compName = (comp.name || "").toString().trim();
       if (!compName) continue;
@@ -700,6 +778,11 @@ export class LocalSeoOpportunityService {
 
       const suggestedActions: OpportunityAction[] = [
         {
+          label: "Request Patient Reviews",
+          actionType: "OPEN_REVIEWS",
+          route: "/reviews",
+        },
+        {
           label: "View Competitors",
           actionType: "OPEN_COMPETITORS",
           route: "/local-seo?tab=competitors",
@@ -710,14 +793,14 @@ export class LocalSeoOpportunityService {
         category: "COMPETITORS",
         type: "COMPETITOR_REVIEW_GAP",
         entityKey,
-        title: `Address review deficit vs. ${compName} (+${reviewGap} reviews)`,
-        summary: `Observed review gap of ${reviewGap} reviews (${compReviewCount} vs ${clinicReviewCount}).`,
+        title: `Close ${reviewGap}-review gap vs. ${compName}`,
+        summary: `Collecting more verified patient reviews will strengthen your local social proof against ${compName}.`,
         evidence: {
           metric: "Review Count Gap",
           observedValue: `Competitor: ${compReviewCount} reviews vs Clinic: ${clinicReviewCount} reviews`,
           benchmark: "> 20 reviews gap",
           context: `${compName} has ${reviewGap} more observed reviews than the clinic (${compReviewCount} vs ${clinicReviewCount}).`,
-          source: "CompetitorSnapshot",
+          source: "Google Places Competitors",
         },
         opportunity: `${compName} has an observed review-count advantage of ${reviewGap} reviews (${compReviewCount} vs ${clinicReviewCount}).`,
         suggestedActions,
@@ -809,13 +892,13 @@ export class LocalSeoOpportunityService {
       type: "UNANSWERED_REVIEWS",
       entityKey,
       title: `Respond to ${unansweredCount} pending patient reviews`,
-      summary: `${unansweredCount} patient reviews are currently awaiting a response.`,
+      summary: `Replying promptly shows patients your practice is attentive and engaged.`,
       evidence: {
         metric: "Unanswered Reviews",
         observedValue: String(unansweredCount),
         benchmark: "0 unanswered reviews",
         context: `${unansweredCount} observed reviews currently have no recorded response.`,
-        source: "Database Reviews",
+        source: "Patient Reviews",
       },
       opportunity: `${unansweredCount} observed reviews currently have no recorded response.`,
       suggestedActions,
@@ -899,11 +982,14 @@ export class LocalSeoOpportunityService {
     }
 
     const entityKey = "content:google-post-cadence";
+    const postRoute = context.doctorSpecialty
+      ? `/gbp/posts?draftKeyword=${encodeURIComponent(context.doctorSpecialty)}`
+      : "/gbp/posts";
     const suggestedActions: OpportunityAction[] = [
       {
         label: "Open Google Posts",
         actionType: "OPEN_POSTS",
-        route: "/gbp/posts",
+        route: postRoute,
       },
     ];
 
@@ -914,13 +1000,13 @@ export class LocalSeoOpportunityService {
         type: "CONTENT_CADENCE",
         entityKey,
         title: "Publish a Google Business Profile update",
-        summary: "No Google Posts were found in the available post snapshot.",
+        summary: "Share a clinic announcement, seasonal health tip, or service highlight to keep your profile active.",
         evidence: {
           metric: "Google Post Recency",
           observedValue: "No observed posts",
           benchmark: "14 days",
           context: "No Google Posts were found in the available post snapshot.",
-          source: snapshot.source || "GbpPostSnapshot",
+          source: "Google Business Profile Posts",
         },
         opportunity: "No Google Posts were found in the available post snapshot.",
         suggestedActions,
@@ -976,13 +1062,13 @@ export class LocalSeoOpportunityService {
       type: "CONTENT_CADENCE",
       entityKey,
       title: `Publish a Google Business Profile update (${diffDays} days since last post)`,
-      summary: `The latest observed Google Post is ${diffDays} days old.`,
+      summary: `Share a clinic update or patient tip to refresh your Google profile after ${diffDays} days without a post.`,
       evidence: {
         metric: "Days Since Last Google Post",
         observedValue: `${diffDays} days`,
         benchmark: "14 days",
         context: `Latest observed Google Post was published ${diffDays} days ago.`,
-        source: snapshot.source || "GbpPostSnapshot",
+        source: "Google Business Profile Posts",
       },
       opportunity: `The latest observed Google Post is ${diffDays} days old.`,
       suggestedActions,
@@ -1114,10 +1200,19 @@ export class LocalSeoOpportunityService {
       }
     }
 
-    // Handle previously PENDING opportunities whose underlying signal has resolved
+    // Handle previously PENDING opportunities whose underlying signal has resolved,
+    // and expire stale legacy PENDING rows when V1 structured opportunities are active
+    // so the 6-opportunity global cap is respected.
     if (expireUnmatched) {
-      for (const [key, rec] of existingByDedupKey.entries()) {
-        if (!matchedDedupKeys.has(key) && rec.status === "PENDING") {
+      const matchedRecordIds = new Set<string>();
+      for (const key of matchedDedupKeys) {
+        const matched = existingByDedupKey.get(key);
+        if (matched) matchedRecordIds.add(matched.id);
+      }
+
+      for (const rec of existingRecs) {
+        if (rec.status !== "PENDING") continue;
+        if (!matchedRecordIds.has(rec.id)) {
           await prisma.seoRecommendation.update({
             where: { id: rec.id },
             data: { status: "EXPIRED" },

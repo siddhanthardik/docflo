@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
+import { useSearchParams } from "next/navigation";
 import { MapPin, RefreshCw, Clock, Info, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -17,8 +18,17 @@ interface GridCell {
 }
 
 export function SearchGrid() {
-  const [keywordInput, setKeywordInput] = useState<string>("");
-  const [activeKeyword, setActiveKeyword] = useState<string>("");
+  const searchParams = useSearchParams();
+  const urlKeyword = (searchParams.get("keyword") || "").trim();
+  const [keywordInput, setKeywordInput] = useState<string>(urlKeyword);
+  const [activeKeyword, setActiveKeyword] = useState<string>(urlKeyword);
+
+  useEffect(() => {
+    if (urlKeyword) {
+      setActiveKeyword(urlKeyword);
+      setKeywordInput(urlKeyword);
+    }
+  }, [urlKeyword]);
   const [gridRadiusStep, setGridRadiusStep] = useState<number>(1000); // 200m, 500m, 1km, 2km
   const [scannedGridData, setScannedGridData] = useState<any | null>(null);
   const [refreshing, setRefreshing] = useState(false);

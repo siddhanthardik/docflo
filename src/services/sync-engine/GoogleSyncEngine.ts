@@ -7,6 +7,7 @@ import { GbpReviewsProvider } from "@/lib/google-providers/GbpReviewsProvider";
 import { GbpPostsProvider } from "@/lib/google-providers/GbpPostsProvider";
 import { GbpQaProvider } from "@/lib/google-providers/GbpQaProvider";
 import { GoogleNormalizer } from "@/services/normalization/GoogleNormalizer";
+import { LocalSeoOpportunityService } from "@/services/local-seo-opportunity.service";
 
 export interface SyncAllResult {
   success: boolean;
@@ -237,6 +238,23 @@ export class GoogleSyncEngine {
           // We intentionally do NOT update locationName here to prevent overwriting Google identifiers with human-readable titles.
         }
       });
+
+      // Auto-reconcile Local SEO growth opportunities after sync
+      try {
+        const doctor = await prisma.doctor.findUnique({
+          where: { id: doctorId },
+          select: { specialty: true },
+        });
+        const evalContext = {
+          doctorId,
+          gbpAccountId: account.id,
+          doctorSpecialty: doctor?.specialty ?? null,
+        };
+        const freshOpps = await LocalSeoOpportunityService.evaluateAll(evalContext);
+        await LocalSeoOpportunityService.reconcileOpportunities(evalContext, freshOpps);
+      } catch (oppErr) {
+        console.warn("[GoogleSyncEngine] Failed to reconcile opportunities after sync:", oppErr);
+      }
 
       return { success: true, lastSyncAt: syncedAt };
     } catch (error: any) {

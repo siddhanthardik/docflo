@@ -21,6 +21,19 @@ import {
   executeOpportunityAction
 } from "./opportunity-ui";
 
+function formatEvidenceSource(source?: string): string | null {
+  if (!source) return null;
+  const map: Record<string, string> = {
+    "SearchGridSnapshot + GbpKeywordSnapshot": "Google Places Search Grid & Search Impressions",
+    SearchGridSnapshot: "Google Places Search Grid",
+    CompetitorSnapshot: "Google Places Competitors",
+    GbpPostSnapshot: "Google Business Profile Posts",
+    "Database Reviews": "Patient Reviews",
+    GBPPost: "Google Business Profile Posts",
+  };
+  return map[source] || source;
+}
+
 interface RecommendationsListProps {
   onNavigateTab?: (tab: "overview" | "rank-tracker" | "competitors" | "profile-health" | "recommendations") => void;
 }
@@ -514,14 +527,14 @@ export function RecommendationsList({ onNavigateTab }: RecommendationsListProps)
                         </div>
                       )}
                     </div>
-                    {opp.evidence.context && (
+                    {opp.evidence.context && opp.evidence.context.trim() !== opp.summary.trim() && (
                       <p className="text-gray-600 text-[11px] pt-1 border-t border-gray-200/60 leading-relaxed">
                         {opp.evidence.context}
                       </p>
                     )}
                     {opp.evidence.source && (
                       <p className="text-[10px] text-gray-400">
-                        Source: {opp.evidence.source}
+                        Source: {formatEvidenceSource(opp.evidence.source)}
                       </p>
                     )}
                   </div>

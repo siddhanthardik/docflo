@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { AIAgentsService } from "@/services/ai-agents.service";
 import { verifyCronRequest } from "@/lib/cron-auth";
+import { LocalSeoOpportunityService } from "@/services/local-seo-opportunity.service";
 
 export async function GET(req: Request) {
   const unauth = verifyCronRequest(req);
@@ -45,35 +46,15 @@ export async function GET(req: Request) {
 
       if (!gbpAccount) continue;
 
-      const { generateAlgorithmicTasks } = await import("@/app/api/local-seo/recommendations/route");
-      const tasks = await generateAlgorithmicTasks(config.doctorId, gbpAccount.id);
+      const evalContext = {
+        doctorId: config.doctorId,
+        gbpAccountId: gbpAccount.id,
+        doctorSpecialty: doctor?.specialty ?? null,
+      };
+      const freshOpps = await LocalSeoOpportunityService.evaluateAll(evalContext);
+      await LocalSeoOpportunityService.reconcileOpportunities(evalContext, freshOpps);
 
-      // Save new tasks to DB if not already pending
-      for (const task of tasks) {
-        const existing = await prisma.seoRecommendation.findFirst({
-          where: {
-            gbpAccountId: gbpAccount.id,
-            title: task.title,
-            status: "PENDING",
-          },
-        });
-
-        if (!existing) {
-          await prisma.seoRecommendation.create({
-            data: {
-              gbpAccountId: gbpAccount.id,
-              category: task.category,
-              title: task.title,
-              description: task.description,
-              priority: task.priority,
-              impact: task.impact,
-              status: "PENDING",
-            },
-          }).catch((e) => console.warn("Could not save cron recommendation:", e));
-        }
-      }
-
-      console.log(`[Copilot Agent] Generated ${tasks.length} local growth tasks for doctor ${config.doctorId}`);
+      console.log(`[Copilot Agent] Evaluated ${freshOpps.length} local growth opportunities for doctor ${config.doctorId}`);
     }
 
     return NextResponse.json({ success: true, message: "Google Maps & Local Growth Copilot CRON finished" });
