@@ -36,13 +36,17 @@ export function SearchGrid() {
     { keyword: effectiveKeyword, radiusStep: String(gridRadiusStep) }
   );
 
-  // Use freshly scanned grid data if it matches effective keyword, otherwise fallback to server query
+  // Use freshly scanned grid data ONLY if it matches BOTH effective keyword AND active radius step
   const gridData = useMemo(() => {
-    if (scannedGridData && (scannedGridData.keyword || scannedGridData.exactKeyword)?.toLowerCase() === effectiveKeyword.toLowerCase()) {
+    if (
+      scannedGridData &&
+      (scannedGridData.keyword || scannedGridData.exactKeyword)?.toLowerCase() === effectiveKeyword.toLowerCase() &&
+      Number(scannedGridData.spacingMeters) === gridRadiusStep
+    ) {
       return scannedGridData;
     }
     return serverGridData;
-  }, [scannedGridData, serverGridData, effectiveKeyword]);
+  }, [scannedGridData, serverGridData, effectiveKeyword, gridRadiusStep]);
 
   // Dynamic Keyword Pill Generator with Strict Case-Insensitive Deduplication
   const dynamicSuggestedKeywords = useMemo(() => {
@@ -301,18 +305,20 @@ export function SearchGrid() {
           </div>
         )}
 
-        {/* Empty State */}
+        {/* Empty / Scan Required State */}
         {requiresRefresh && !refreshing && grid.length === 0 && (
           <div className="border-2 border-dashed border-gray-200 rounded-2xl p-12 text-center bg-gray-50/40">
             <div className="w-12 h-12 bg-indigo-50 rounded-full flex items-center justify-center mx-auto mb-3">
               <MapPin className="w-6 h-6 text-indigo-500" />
             </div>
-            <h4 className="text-base font-semibold text-gray-800 mb-1">No Grid Data Yet</h4>
-            <p className="text-xs text-gray-400 mb-5 max-w-sm mx-auto">
-              Click "Generate Search Grid" to scan 25 points around your clinic for &ldquo;{activeDisplayQuery}&rdquo; and observe where you rank on Google Maps.
+            <h4 className="text-base font-semibold text-gray-800 mb-1">
+              Scan Required for {gridRadiusStep >= 1000 ? `${gridRadiusStep / 1000}km` : `${gridRadiusStep}m`} Grid
+            </h4>
+            <p className="text-xs text-gray-500 mb-5 max-w-md mx-auto">
+              No cached snapshot exists for &ldquo;{activeDisplayQuery}&rdquo; at {gridRadiusStep}m spacing. Click below to scan 25 coordinates around your clinic and observe Google Places API positions.
             </p>
-            <Button onClick={() => handleRefresh()} disabled={refreshing} className="bg-[#4F46E5] hover:bg-[#4338CA] rounded-xl font-semibold text-xs h-9 px-4">
-              {refreshing ? <><RefreshCw className="w-3.5 h-3.5 mr-1.5 animate-spin" />Scanning...</> : "Generate Search Grid"}
+            <Button onClick={() => handleRefresh()} disabled={refreshing} className="bg-[#4F46E5] hover:bg-[#4338CA] rounded-xl font-semibold text-xs h-9 px-4 cursor-pointer">
+              {refreshing ? <><RefreshCw className="w-3.5 h-3.5 mr-1.5 animate-spin" />Scanning...</> : `Scan ${gridRadiusStep >= 1000 ? `${gridRadiusStep / 1000}km` : `${gridRadiusStep}m`} Grid`}
             </Button>
           </div>
         )}
@@ -376,6 +382,12 @@ export function SearchGrid() {
                 <span className="w-3 h-3 rounded-full bg-[#4F46E5] inline-block" />
                 <span>Your Clinic</span>
               </div>
+              {gridData?.solvData?.errorCount > 0 && (
+                <div className="flex items-center gap-1.5 font-medium text-slate-600">
+                  <span className="w-3 h-3 rounded-full bg-slate-500 inline-block" />
+                  <span>API Error ({gridData.solvData.errorCount} excluded)</span>
+                </div>
+              )}
               <div className="flex items-center gap-1 ml-auto text-gray-400 text-[11px]">
                 <Info className="w-3.5 h-3.5" />
                 <span>Click any marker to inspect rank and distance</span>

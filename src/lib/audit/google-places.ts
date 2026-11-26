@@ -1,4 +1,5 @@
 import { CLINICAL_MEDICAL_RULES } from "./healthcare-intelligence";
+import { GooglePlacesProvider } from "@/lib/google-providers/GooglePlacesProvider";
 
 export interface GooglePlaceDetails {
   placeId: string;
@@ -929,6 +930,18 @@ export function offsetCoord(lat: number, lng: number, dNorth: number, dEast: num
   };
 }
 
+export type GridNodeStatus = "ok" | "not_found" | "error";
+
+export type GridRankCell = {
+  lat: number;
+  lng: number;
+  row: number;
+  col: number;
+  rank: number | null;
+  found: boolean;
+  status: GridNodeStatus;
+};
+
 export async function unifiedGeoGrid(
   specialtyLabel: string,
   searchPhraseContext: string,
@@ -939,11 +952,11 @@ export async function unifiedGeoGrid(
   gridSize = 5,
   spacingMeters = 500,
   verifiedPlaceId?: string
-): Promise<{ ranks: {lat: number, lng: number, row: number, col: number, rank: number, found: boolean}[], centroidRank: number, organicRank: number }> {
+): Promise<{ ranks: GridRankCell[], centroidRank: number | null, organicRank: number | null }> {
   
   // 1. Generate 5x5 grid points
   const half = Math.floor(gridSize / 2);
-  const gridPoints: any[] = [];
+  const gridPoints: { row: number; col: number; lat: number; lng: number }[] = [];
   for (let row = 0; row < gridSize; row++) {
     for (let col = 0; col < gridSize; col++) {
       const dNorth = (half - row) * spacingMeters;
@@ -953,64 +966,75 @@ export async function unifiedGeoGrid(
     }
   }
 
-  // Preserve the exact search keyword without silent stripping
+  // Preserve the exact user-entered keyword without silent rewriting or location appending
   const rawKeyword = (specialtyLabel || "").trim();
-  const hasLocationWords = /\b(?:in|at|near|around)\b/i.test(rawKeyword);
 
-  // Function to search from a specific point
-  const searchFromPoint = async (lat: number, lng: number, useLocationBias: boolean) => {
-    let urlStr = "";
-    const searchRadius = Math.max(1000, spacingMeters * 1.5);
-
-    if (useLocationBias) {
-      if (hasLocationWords) {
-        // Natural language query with location intent (e.g., "pediatrician in safdarjung enclave")
-        // Use textsearch with location bias so the user's exact keyword is preserved verbatim
-        urlStr = `https://maps.googleapis.com/maps/api/place/textsearch/json?query=${encodeURIComponent(rawKeyword)}&location=${lat},${lng}&radius=${searchRadius}&key=${apiKey}`;
-      } else {
-        // Specialty keyword without prepositions (e.g., "pediatrician")
-        urlStr = `https://maps.googleapis.com/maps/api/place/nearbysearch/json?location=${lat},${lng}&radius=${searchRadius}&keyword=${encodeURIComponent(rawKeyword)}&key=${apiKey}`;
-      }
-    } else {
-      const textQuery = hasLocationWords ? rawKeyword : `${rawKeyword} in ${searchPhraseContext}`;
-      urlStr = `https://maps.googleapis.com/maps/api/place/textsearch/json?query=${encodeURIComponent(textQuery)}&key=${apiKey}`;
+  // Function to search from a specific point using standardized Places API (New) searchText
+  const searchFromPoint = async (
+    lat: number,
+    lng: number,
+    useLocationBias: boolean
+  ): Promise<{ rank: number | null; found: boolean; status: GridNodeStatus }> => {
+    if (!rawKeyword || !apiKey) {
+      return { rank: null, found: false, status: "error" };
     }
 
-    try {
-      const res = await fetch(urlStr, { headers: { Accept: "application/json" } });
-      if (!res.ok) return 21;
-      const data = await res.json();
-      if (data.status !== "OK" || !data.results) return 21;
+    const searchRadius = Math.max(1000, spacingMeters * 1.5);
 
-      // 1. Primary Identification: Match verified Google Place ID
-      if (verifiedPlaceId) {
-        const placeIdIdx = data.results.findIndex((r: any) => r.place_id === verifiedPlaceId);
-        if (placeIdIdx >= 0) return placeIdIdx + 1;
+    try {
+      const data = await GooglePlacesProvider.searchTextCompetitors(
+        rawKeyword,
+        useLocationBias ? lat : null,
+        useLocationBias ? lng : null,
+        apiKey,
+        useLocationBias ? searchRadius : null,
+        20
+      );
+
+      if (!data || typeof data !== "object") {
+        return { rank: null, found: false, status: "error" };
       }
 
-      // 2. Secondary Identification: Conservative name matching
-      const cleanTargetName = businessName.toLowerCase().replace(/[^a-z0-9\s]/g, "");
-      const idx = data.results.findIndex((r: any) => {
-        const rName = (r.name || "").toLowerCase().replace(/[^a-z0-9\s]/g, "");
-        return rName.includes(cleanTargetName.split(" ").slice(0, 3).join(" ")) ||
-               cleanTargetName.includes(rName.split(" ").slice(0, 2).join(" "));
-      });
+      const results: any[] = Array.isArray(data.places) ? data.places : [];
 
-      return idx >= 0 ? idx + 1 : 21; // 21 means not found in top 20
+      // 1. Primary Identification: Match verified Google Place ID exclusively when available
+      if (verifiedPlaceId) {
+        const placeIdIdx = results.findIndex((r: any) => r.id === verifiedPlaceId);
+        if (placeIdIdx >= 0) {
+          return { rank: placeIdIdx + 1, found: true, status: "ok" };
+        }
+        return { rank: 21, found: false, status: "not_found" };
+      }
+
+      // 2. Secondary Identification: Conservative name matching only when verified Place ID is unavailable
+      const cleanTargetName = businessName.toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+      if (cleanTargetName) {
+        const idx = results.findIndex((r: any) => {
+          const rName = (r.displayName?.text || "").toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+          if (!rName) return false;
+          return rName.includes(cleanTargetName.split(" ").slice(0, 3).join(" ")) ||
+                 cleanTargetName.includes(rName.split(" ").slice(0, 2).join(" "));
+        });
+        if (idx >= 0) {
+          return { rank: idx + 1, found: true, status: "ok" };
+        }
+      }
+
+      return { rank: 21, found: false, status: "not_found" };
     } catch {
-      return 21;
+      return { rank: null, found: false, status: "error" };
     }
   };
 
   // 2. Fetch ranks for 25 points concurrently in batches
   const batchSize = 5;
-  const ranks: any[] = [];
+  const ranks: GridRankCell[] = [];
   for (let i = 0; i < gridPoints.length; i += batchSize) {
     const batch = gridPoints.slice(i, i + batchSize);
     const batchResults = await Promise.all(
       batch.map(async (point) => {
-        const rank = await searchFromPoint(point.lat, point.lng, true);
-        return { ...point, rank, found: rank <= 20 };
+        const obs = await searchFromPoint(point.lat, point.lng, true);
+        return { ...point, rank: obs.rank, found: obs.found, status: obs.status };
       })
     );
     ranks.push(...batchResults);
@@ -1020,24 +1044,50 @@ export async function unifiedGeoGrid(
   }
 
   // 3. Get organic rank (no location bias)
-  const organicRank = await searchFromPoint(centerLat, centerLng, false);
+  const organicObs = await searchFromPoint(centerLat, centerLng, false);
+  const organicRank = organicObs.status === "error" ? null : organicObs.rank;
   
   // 4. Centroid rank is the center of the grid
-  const centroidRank = ranks.find(r => r.row === half && r.col === half)?.rank || 21;
+  const centroidCell = ranks.find(r => r.row === half && r.col === half);
+  const centroidRank = centroidCell?.status === "error" ? null : (centroidCell?.rank ?? 21);
 
   return { ranks, centroidRank, organicRank };
 }
 
-export function calculateSoLV(gridRanks: { rank: number; found: boolean }[]) {
+export function calculateSoLV(gridRanks: { rank: number | null; found: boolean; status?: GridNodeStatus }[]) {
   if (!gridRanks || gridRanks.length === 0) {
     return {
-      solv: 0,
-      top3Coverage: 0,
-      top10Coverage: 0,
+      solv: 0 as number | null,
+      top3Coverage: 0 as number | null,
+      top10Coverage: 0 as number | null,
+      avgRankFound: null as number | null,
+      unrankedCount: 0,
+      foundCount: 0,
+      errorCount: 0,
+      validNodes: 0,
+      totalNodes: 0,
+      scanStatus: "empty" as const,
+    };
+  }
+
+  const validNodes = gridRanks.filter(
+    (cell) => cell && cell.status !== "error" && typeof cell.rank === "number" && cell.rank >= 0
+  );
+  const errorCount = gridRanks.length - validNodes.length;
+
+  // All-error scan: never report misleading 0% visibility
+  if (validNodes.length === 0) {
+    return {
+      solv: null,
+      top3Coverage: null,
+      top10Coverage: null,
       avgRankFound: null,
       unrankedCount: 0,
       foundCount: 0,
-      totalNodes: 0,
+      errorCount,
+      validNodes: 0,
+      totalNodes: gridRanks.length,
+      scanStatus: "all_error" as const,
     };
   }
 
@@ -1047,28 +1097,29 @@ export function calculateSoLV(gridRanks: { rank: number; found: boolean }[]) {
   let foundCount = 0;
   let rankSumFound = 0;
 
-  for (const cell of gridRanks) {
-    if (cell.found && cell.rank > 0 && cell.rank <= 20) {
+  for (const cell of validNodes) {
+    const rank = cell.rank as number;
+    if (cell.found && rank > 0 && rank <= 20) {
       foundCount++;
-      rankSumFound += cell.rank;
-      if (cell.rank === 1) totalScore += 100;
-      else if (cell.rank === 2) totalScore += 85;
-      else if (cell.rank === 3) totalScore += 70;
-      else if (cell.rank <= 5) totalScore += 50;
-      else if (cell.rank <= 10) totalScore += 25;
+      rankSumFound += rank;
+      if (rank === 1) totalScore += 100;
+      else if (rank === 2) totalScore += 85;
+      else if (rank === 3) totalScore += 70;
+      else if (rank <= 5) totalScore += 50;
+      else if (rank <= 10) totalScore += 25;
       else totalScore += 10;
 
-      if (cell.rank <= 3) top3Count++;
-      if (cell.rank <= 10) top10Count++;
+      if (rank <= 3) top3Count++;
+      if (rank <= 10) top10Count++;
     }
   }
 
-  const maxPossibleScore = gridRanks.length * 100;
+  const maxPossibleScore = validNodes.length * 100;
   const solv = Math.round((totalScore / maxPossibleScore) * 100);
-  const top3Coverage = Math.round((top3Count / gridRanks.length) * 100);
-  const top10Coverage = Math.round((top10Count / gridRanks.length) * 100);
+  const top3Coverage = Math.round((top3Count / validNodes.length) * 100);
+  const top10Coverage = Math.round((top10Count / validNodes.length) * 100);
   const avgRankFound = foundCount > 0 ? Number((rankSumFound / foundCount).toFixed(1)) : null;
-  const unrankedCount = gridRanks.length - foundCount;
+  const unrankedCount = validNodes.length - foundCount;
 
   return {
     solv,
@@ -1077,21 +1128,33 @@ export function calculateSoLV(gridRanks: { rank: number; found: boolean }[]) {
     avgRankFound,
     unrankedCount,
     foundCount,
+    errorCount,
+    validNodes: validNodes.length,
     totalNodes: gridRanks.length,
+    scanStatus: errorCount > 0 ? ("partial_error" as const) : ("ok" as const),
   };
 }
 
-export function calculateCompositeRank(gridRanks: {rank: number; found?: boolean}[], centroidRank: number, organicRank: number) {
+export function calculateCompositeRank(
+  gridRanks: { rank: number | null; found?: boolean; status?: GridNodeStatus }[],
+  centroidRank: number | null,
+  organicRank: number | null
+) {
+  const validRanks = gridRanks.filter(
+    (r) => r && r.status !== "error" && typeof r.rank === "number" && r.rank >= 0
+  );
   // Only average over nodes where clinic was actually found (rank <= 20)
-  const foundRanks = gridRanks.filter(r => r.rank <= 20).map(r => r.rank);
+  const foundRanks = validRanks.filter(r => (r.rank as number) <= 20).map(r => r.rank as number);
   const avgGridRank = foundRanks.length > 0
     ? Number((foundRanks.reduce((sum, r) => sum + r, 0) / foundRanks.length).toFixed(1))
     : 21;
 
-  const compositeRank = Math.round(0.45 * avgGridRank + 0.35 * centroidRank + 0.20 * organicRank);
+  const safeCentroid = typeof centroidRank === "number" ? centroidRank : 21;
+  const safeOrganic = typeof organicRank === "number" ? organicRank : 21;
+  const compositeRank = Math.round(0.45 * avgGridRank + 0.35 * safeCentroid + 0.20 * safeOrganic);
   
-  // Calculate variance (std dev)
-  const allRanks = [...gridRanks.map(r => r.rank), centroidRank, organicRank];
+  // Calculate variance (std dev) across valid observations
+  const allRanks = [...validRanks.map(r => r.rank as number), safeCentroid, safeOrganic];
   const mean = allRanks.reduce((sum, r) => sum + r, 0) / allRanks.length;
   const variance = allRanks.reduce((sum, r) => sum + Math.pow(r - mean, 2), 0) / allRanks.length;
   const stdDev = Math.sqrt(variance);
@@ -1100,6 +1163,6 @@ export function calculateCompositeRank(gridRanks: {rank: number; found?: boolean
   if (stdDev < 2) confidence = "high";
   else if (stdDev < 5) confidence = "medium";
 
-  return { compositeRank, confidence, avgGridRank, stdDev, organicRank, centroidRank };
+  return { compositeRank, confidence, avgGridRank, stdDev, organicRank: safeOrganic, centroidRank: safeCentroid };
 }
 

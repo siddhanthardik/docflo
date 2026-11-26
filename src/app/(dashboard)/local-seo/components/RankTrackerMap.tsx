@@ -9,8 +9,9 @@ export interface GridCell {
   col: number;
   lat: number;
   lng: number;
-  rank: number;
+  rank: number | null;
   found: boolean;
+  status?: "ok" | "not_found" | "error";
 }
 
 interface RankTrackerMapProps {
@@ -22,11 +23,14 @@ interface RankTrackerMapProps {
   keyword?: string;
 }
 
-function getBadgeColors(rank: number, found: boolean, isCenter: boolean) {
+function getBadgeColors(rank: number | null, found: boolean, isCenter: boolean, status?: "ok" | "not_found" | "error") {
   if (isCenter) {
     return { bg: "#4F46E5", border: "#3730A3", text: "#FFFFFF", label: "★" };
   }
-  if (!found || rank === 0 || rank > 20) {
+  if (status === "error" || (rank === null && !found)) {
+    return { bg: "#64748B", border: "#475569", text: "#FFFFFF", label: "!" };
+  }
+  if (!found || rank === null || rank === 0 || rank > 20) {
     return { bg: "#F43F5E", border: "#E11D48", text: "#FFFFFF", label: ">20" };
   }
   if (rank <= 3) {
@@ -192,7 +196,7 @@ export function RankTrackerMap({
 
       validCells.forEach((cell) => {
         const isCenter = cell.row === centerRow && cell.col === centerCol;
-        const colors = getBadgeColors(cell.rank, cell.found, isCenter);
+        const colors = getBadgeColors(cell.rank, cell.found, isCenter, cell.status);
         const size = 34;
         const fontSize = colors.label.length > 2 ? 10 : 12;
 
@@ -276,8 +280,9 @@ export function RankTrackerMap({
         const dCol = cell.col - centerCol;
         const dir = getDirectionLabel(dRow, dCol);
         const approxDist = Math.round(Math.sqrt(dRow * dRow + dCol * dCol) * spacingMeters);
-        const isOutsideTop20 = !cell.found || cell.rank === 0 || cell.rank > 20;
-        const rankText = isOutsideTop20 ? "Outside Top 20" : `#${cell.rank}`;
+        const isErrorNode = cell.status === "error" || (cell.rank === null && !cell.found);
+        const isOutsideTop20 = !isErrorNode && (!cell.found || cell.rank === null || cell.rank === 0 || cell.rank > 20);
+        const rankText = isErrorNode ? "API Error (Excluded)" : isOutsideTop20 ? "Outside Top 20" : `#${cell.rank}`;
 
         const popupContent = `
           <div style="font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 4px 2px; min-width: 195px;">

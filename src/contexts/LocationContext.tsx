@@ -50,14 +50,27 @@ export function LocationProvider({ children }: { children: React.ReactNode }) {
             const lastAutoSync = sessionStorage.getItem("gyrex_last_auto_sync");
             const shouldAutoSync = !lastAutoSync || (Date.now() - Number(lastAutoSync)) > 15 * 60 * 1000;
             if (shouldAutoSync) {
-              sessionStorage.setItem("gyrex_last_auto_sync", Date.now().toString());
-              fetch("/api/local-seo/sync", { method: "POST" })
+              window.dispatchEvent(new CustomEvent("gyrex:gbp-sync-start"));
+              fetch("/api/local-seo/sync", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ force: false }),
+              })
                 .then(async (syncRes) => {
-                  if (syncRes.ok) {
-                    window.dispatchEvent(new CustomEvent("gyrex:gbp-synced"));
+                  const syncData = await syncRes.json().catch(() => null);
+                  if (syncRes.ok && syncData?.success) {
+                    sessionStorage.setItem("gyrex_last_auto_sync", Date.now().toString());
+                    sessionStorage.removeItem("gyrex_sync_reconnect_required");
+                  } else if (syncData?.code === "GBP_RECONNECT_REQUIRED") {
+                    sessionStorage.setItem("gyrex_last_auto_sync", Date.now().toString());
+                    sessionStorage.setItem("gyrex_sync_reconnect_required", "1");
                   }
+                  window.dispatchEvent(new CustomEvent("gyrex:gbp-synced", { detail: syncData }));
                 })
-                .catch((err) => console.warn("[AutoSync] Background sync failed:", err));
+                .catch((err) => {
+                  console.warn("[AutoSync] Background sync failed:", err);
+                  window.dispatchEvent(new CustomEvent("gyrex:gbp-synced", { detail: { success: false } }));
+                });
             }
           }
         }

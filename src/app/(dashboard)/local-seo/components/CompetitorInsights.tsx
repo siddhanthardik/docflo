@@ -19,6 +19,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useToast } from "@/components/ui/use-toast";
+import { resolveGeographicScopeForKeyword } from "@/lib/local-seo/competitor-cache";
+import { partitionCompetitorsForDisplay, resolveActiveCompetitorQuery } from "@/lib/local-seo/competitor-grouping";
 
 interface Competitor {
   id?: string;
@@ -413,25 +415,34 @@ export function CompetitorInsights() {
   const [refreshing, setRefreshing] = useState(false);
   const [showAll, setShowAll] = useState(true);
   const [expandedPlaceId, setExpandedPlaceId] = useState<string | null>(null);
-  const [profileFilter, setProfileFilter] = useState<"all" | "doctors" | "hospitals">("all");
+  const [showInstitutional, setShowInstitutional] = useState(false);
 
   // Collapse drawer when query changes
   useEffect(() => {
     setExpandedPlaceId(null);
   }, [selectedKeyword]);
 
+  const { data: overviewData } = useLocalSeoModule<any>('overview');
+  const { data: keywordsData } = useLocalSeoModule<any>('keywords');
+
+  const effectiveScope = useMemo(() => {
+    return resolveGeographicScopeForKeyword(
+      selectedKeyword,
+      overviewData?.city,
+      overviewData?.neighborhood
+    );
+  }, [selectedKeyword, overviewData?.city, overviewData?.neighborhood]);
+
   const competitorParams = useMemo<Record<string, string>>(() => {
     const params: Record<string, string> = {
       mode: "ranking",
-      scope: "local",
+      scope: effectiveScope,
     };
     if (selectedKeyword) params.keyword = selectedKeyword;
     if (forceRefresh) params.refresh = "true";
     return params;
-  }, [selectedKeyword, forceRefresh]);
+  }, [selectedKeyword, effectiveScope, forceRefresh]);
 
-  const { data: overviewData } = useLocalSeoModule<any>('overview');
-  const { data: keywordsData } = useLocalSeoModule<any>('keywords');
   const { 
     data: rawCompetitorList, 
     isLoading, 
@@ -529,44 +540,36 @@ export function CompetitorInsights() {
     allRows.push(row);
   }
 
-  // Filter rows by profile type (All, Doctors Only, Hospitals Only)
-  const filteredRows = useMemo(() => {
-    if (profileFilter === "doctors") {
-      return allRows.filter((r) => r.isYou || r.isPractitioner || (!r.isHospital && /\b(?:dr\.?|doctor|pediatrician|clinic)\b/i.test(r.name)));
-    }
-    if (profileFilter === "hospitals") {
-      return allRows.filter((r) => r.isYou || r.isHospital || /\b(?:hospital|institute|centre|center|nursing home)\b/i.test(r.name));
-    }
-    return allRows;
-  }, [allRows, profileFilter]);
-
-  // Determine user's clinic and competitor immediately ahead
-  const youIndex = filteredRows.findIndex(r => r.isYou);
-  const youRow = youIndex !== -1 ? filteredRows[youIndex] : null;
-  const competitorAhead = youIndex > 0 ? filteredRows[youIndex - 1] : null;
-  const reviewsNeededToOvertake = competitorAhead && youRow
-    ? Math.max(0, (competitorAhead.reviewCount || 0) - (youRow.reviewCount || 0))
-    : 0;
+  // Partition into Direct Specialty Peers (primary) and Institutional Visibility (secondary)
+  // Review-gap calculations remain strictly anchored to Direct Specialty Peers
+  const {
+    directSpecialtyPeers,
+    institutionalPeers,
+    youRow,
+    competitorAhead,
+    reviewsNeededToOvertake,
+  } = useMemo(() => partitionCompetitorsForDisplay(allRows), [allRows]);
 
   const safeCity = city || "Delhi";
   const safeNeighborhood = neighborhood || null;
 
-  const displayQuery = queryUsed || selectedKeyword || (
-    safeNeighborhood 
-      ? `${primaryCategory} in ${safeNeighborhood}`
-      : `${primaryCategory} near me`
+  const displayQuery = resolveActiveCompetitorQuery(
+    selectedKeyword,
+    queryUsed,
+    primaryCategory,
+    safeNeighborhood
   );
 
   const googleMapsVerifyUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(displayQuery)}`;
 
   const displayList = useMemo(() => {
-    if (showAll) return filteredRows;
-    const initial = filteredRows.slice(0, 8);
+    if (showAll) return directSpecialtyPeers;
+    const initial = directSpecialtyPeers.slice(0, 8);
     if (youRow && !initial.some(r => r.isYou)) {
       return [...initial, youRow];
     }
     return initial;
-  }, [filteredRows, showAll, youRow]);
+  }, [directSpecialtyPeers, showAll, youRow]);
 
   if (isLoading && !rawCompetitorList) {
     return (
@@ -680,16 +683,9 @@ export function CompetitorInsights() {
           </div>
         </form>
 
-        {/* Local Market & Active Filter */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-gray-100">
-          <div className="flex items-center gap-2 text-xs text-gray-500">
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-gray-50 border border-gray-200/80 rounded-xl font-medium text-gray-700">
-              <MapPin className="w-3.5 h-3.5 text-rose-600" />
-              <span>Local Market: <strong className="text-gray-900">{safeNeighborhood ? `${safeNeighborhood}, ${safeCity}` : safeCity}</strong></span>
-            </span>
-          </div>
-
-          {selectedKeyword && (
+        {/* Active Filter */}
+        {selectedKeyword && (
+          <div className="flex items-center justify-end pt-3 border-t border-gray-100">
             <div className="flex items-center gap-2 px-3.5 py-1.5 bg-indigo-50/80 border border-indigo-100 rounded-xl text-xs">
               <span className="text-gray-500 font-medium">Filter:</span>
               <span className="font-bold text-indigo-700 bg-white px-2 py-0.5 rounded-md shadow-2xs border border-indigo-200/70">
@@ -705,8 +701,8 @@ export function CompetitorInsights() {
                 <span>Reset</span>
               </button>
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* ── CARD 2: COMPETITOR SEARCH TERM INTERCEPT ── */}
@@ -726,16 +722,17 @@ export function CompetitorInsights() {
         }}
       />
 
-      {/* ── CARD 3: RANKING LADDER & COMPETITOR ANALYSIS ── */}
+      {/* ── CARD 3: DIRECT SPECIALTY PEERS & INSTITUTIONAL VISIBILITY ── */}
       <div className="space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2.5 flex-wrap">
+            <h4 className="text-sm font-bold text-gray-900">Direct Specialty Peers</h4>
             <p className="text-xs sm:text-sm text-gray-600 font-medium">
-              Competitors for{" "}
+              for{" "}
               <strong className="text-gray-900 font-bold">
-                {selectedKeyword ? `"${selectedKeyword}"` : primaryCategory}
+                &ldquo;{displayQuery}&rdquo;
               </strong>{" "}
-              {!selectedKeyword || !/\b(?:in|near)\b/i.test(selectedKeyword) ? `in ${safeNeighborhood ? `${safeNeighborhood}, ${safeCity}` : safeCity} ` : ""}(click to inspect intelligence)
+              <span className="text-gray-400">(click any peer to inspect intelligence)</span>
             </p>
             {isFetching && (
               <span className="inline-flex items-center gap-1.5 text-xs text-indigo-700 font-semibold bg-indigo-50 px-2.5 py-0.5 rounded-full border border-indigo-200/70 animate-pulse">
@@ -744,37 +741,9 @@ export function CompetitorInsights() {
               </span>
             )}
           </div>
-
-          {/* Profile Filter Pills (Doctors vs Hospitals vs All) */}
-          <div className="flex items-center gap-1.5 bg-gray-100/90 p-1 rounded-xl border border-gray-200/80 text-xs">
-            <button
-              type="button"
-              onClick={() => setProfileFilter("all")}
-              className={`px-2.5 py-1 rounded-lg font-semibold transition-all cursor-pointer ${
-                profileFilter === "all" ? "bg-white text-indigo-700 shadow-2xs border border-gray-200/60" : "text-gray-600 hover:text-gray-900"
-              }`}
-            >
-              All Profiles ({allRows.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setProfileFilter("doctors")}
-              className={`px-2.5 py-1 rounded-lg font-semibold transition-all cursor-pointer ${
-                profileFilter === "doctors" ? "bg-white text-emerald-700 shadow-2xs border border-gray-200/60" : "text-gray-600 hover:text-gray-900"
-              }`}
-            >
-              Doctors Only
-            </button>
-            <button
-              type="button"
-              onClick={() => setProfileFilter("hospitals")}
-              className={`px-2.5 py-1 rounded-lg font-semibold transition-all cursor-pointer ${
-                profileFilter === "hospitals" ? "bg-white text-blue-700 shadow-2xs border border-gray-200/60" : "text-gray-600 hover:text-gray-900"
-              }`}
-            >
-              Hospitals & Clinics
-            </button>
-          </div>
+          <span className="text-xs text-gray-500 font-medium">
+            {directSpecialtyPeers.length} {directSpecialtyPeers.length === 1 ? "peer" : "peers"}
+          </span>
         </div>
 
         {/* Table column headers */}
@@ -830,7 +799,7 @@ export function CompetitorInsights() {
                           </p>
                         ) : (comp.rank ?? 1) === 1 ? (
                           <p className="text-[11px] text-emerald-700 font-medium truncate mt-0.5 flex items-center gap-1">
-                            <span>🏆 <strong>#1 Ranked Practice</strong> in your search area on Google Maps</span>
+                            <span>🏆 <strong>#1 in observed Google Places results</strong> for this search</span>
                           </p>
                         ) : competitorAhead ? (
                           <p className="text-[11px] text-emerald-700 font-medium truncate mt-0.5 flex items-center gap-1">
@@ -1085,21 +1054,81 @@ export function CompetitorInsights() {
         )}
 
         {/* Show all / Show top 8 toggle */}
-        {!showAll && allRows.length > 8 && (
+        {!showAll && directSpecialtyPeers.length > 8 && (
           <button
             onClick={() => setShowAll(true)}
             className="w-full py-3 text-xs text-indigo-600 hover:text-indigo-800 transition-colors font-semibold flex items-center justify-center gap-1 mt-2 cursor-pointer bg-white rounded-xl border border-gray-100"
           >
-            Show all {allRows.length} competing clinics <ChevronDown className="w-3.5 h-3.5" />
+            Show all {directSpecialtyPeers.length} direct specialty peers <ChevronDown className="w-3.5 h-3.5" />
           </button>
         )}
-        {showAll && allRows.length > 8 && (
+        {showAll && directSpecialtyPeers.length > 8 && (
           <button
             onClick={() => setShowAll(false)}
             className="w-full py-3 text-xs text-indigo-600 hover:text-indigo-800 transition-colors font-semibold flex items-center justify-center gap-1 mt-2 cursor-pointer bg-white rounded-xl border border-gray-100"
           >
             Show top 8 <ChevronUp className="w-3.5 h-3.5" />
           </button>
+        )}
+
+        {/* ── SECONDARY COLLAPSIBLE SECTION: INSTITUTIONAL VISIBILITY ── */}
+        {institutionalPeers.length > 0 && (
+          <div className="bg-gray-50/70 rounded-2xl border border-gray-200/80 overflow-hidden mt-4">
+            <button
+              type="button"
+              onClick={() => setShowInstitutional((prev) => !prev)}
+              aria-expanded={showInstitutional}
+              className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-gray-100/60 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-gray-800">Institutional Visibility</span>
+                <span className="text-[11px] font-medium text-gray-500 bg-white px-2 py-0.5 rounded-full border border-gray-200/80">
+                  {institutionalPeers.length} {institutionalPeers.length === 1 ? "hospital / network" : "hospitals & networks"}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-600">
+                <span>{showInstitutional ? "Hide" : "Show"}</span>
+                {showInstitutional ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </div>
+            </button>
+
+            {showInstitutional && (
+              <div className="p-3 pt-1 space-y-1.5 border-t border-gray-200/70">
+                <p className="text-[11px] text-gray-500 px-1 pb-1">
+                  Hospitals and multi-specialty institutions observed in Google Places results for &ldquo;{displayQuery}&rdquo; (excluded from direct doctor review-gap targets).
+                </p>
+                {institutionalPeers.map((inst, i) => (
+                  <div
+                    key={inst.placeId || `inst-${i}`}
+                    className="flex flex-col md:grid md:grid-cols-[1fr_75px_75px_175px_135px] gap-2 md:gap-x-4 px-3.5 py-2.5 bg-white rounded-xl border border-gray-100 items-center"
+                  >
+                    <div className="min-w-0 w-full flex items-center gap-2.5">
+                      <span className="text-[10px] font-semibold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200 shrink-0">
+                        Hospital
+                      </span>
+                      <span className="text-xs font-semibold text-gray-900 truncate">{inst.name}</span>
+                    </div>
+                    <div className="flex items-center justify-between md:justify-center w-full md:w-auto text-xs font-bold text-gray-800">
+                      <span className="text-gray-400 md:hidden font-medium">Rating</span>
+                      <span>{Number(inst.rating) > 0 ? `${Number(inst.rating).toFixed(1)}★` : "—"}</span>
+                    </div>
+                    <div className="flex items-center justify-between md:justify-center w-full md:w-auto text-xs font-semibold text-gray-700">
+                      <span className="text-gray-400 md:hidden font-medium">Reviews</span>
+                      <span>{(inst.reviewCount || 0).toLocaleString()}</span>
+                    </div>
+                    <div className="flex items-center justify-between md:justify-center w-full md:w-auto text-xs text-gray-500">
+                      <span className="text-gray-400 md:hidden font-medium">Distance</span>
+                      <span>{formatDistance(inst.distanceMeters)}</span>
+                    </div>
+                    <div className="flex items-center justify-between md:justify-center w-full md:w-auto">
+                      <span className="text-xs text-gray-400 md:hidden font-medium">Position</span>
+                      <RankBadge rank={inst.rank} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         )}
 
         {/* Transparent Methodology & Scan Timestamp Footer */}

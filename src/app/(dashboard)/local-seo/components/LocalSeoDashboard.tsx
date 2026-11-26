@@ -1,14 +1,15 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useLocationContext } from "@/contexts/LocationContext";
 import { useLocalSeoModule } from "@/hooks/use-local-seo";
+import { formatLastSyncedLabel, isSyncStale, AUTO_SYNC_STALE_MS } from "@/lib/local-seo-sync-ui";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   TrendingUp, Zap, RefreshCw, Search,
   LayoutDashboard, Users, ShieldCheck,
-  Sparkles, LayoutGrid
+  Sparkles, LayoutGrid, AlertTriangle
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
@@ -34,6 +35,8 @@ const TABS: { id: Tab; label: string; icon: React.ReactNode }[] = [
 export function LocalSeoDashboard() {
   const { connected, activeLocationId, isLoading: contextLoading } = useLocationContext();
   const [runningAnalysis, setRunningAnalysis] = useState(false);
+  const [autoSyncing, setAutoSyncing] = useState(false);
+  const [syncNeedsReconnect, setSyncNeedsReconnect] = useState(false);
   const [activeTab, setActiveTab] = useState<Tab>("overview");
 
   const { data: overviewData, isLoading: overviewLoading, refetch: refetchOverview, lastUpdated } = useLocalSeoModule<any>("overview");
@@ -49,27 +52,80 @@ export function LocalSeoDashboard() {
   const loading = contextLoading || overviewLoading;
 
   useEffect(() => {
-    const handleSynced = () => {
-      queryClient.invalidateQueries({ queryKey: ["local-seo"] });
+    if (typeof window !== "undefined" && sessionStorage.getItem("gyrex_sync_reconnect_required") === "1") {
+      setSyncNeedsReconnect(true);
+    }
+
+    const handleSyncStart = () => {
+      setAutoSyncing(true);
     };
+    const handleSynced = (event: Event) => {
+      setAutoSyncing(false);
+      const detail = (event as CustomEvent)?.detail;
+      if (detail?.code === "GBP_RECONNECT_REQUIRED") {
+        setSyncNeedsReconnect(true);
+        return;
+      }
+      if (detail?.success !== false) {
+        setSyncNeedsReconnect(false);
+        queryClient.invalidateQueries({ queryKey: ["local-seo"] });
+      }
+    };
+    window.addEventListener("gyrex:gbp-sync-start", handleSyncStart);
     window.addEventListener("gyrex:gbp-synced", handleSynced);
-    return () => window.removeEventListener("gyrex:gbp-synced", handleSynced);
+    return () => {
+      window.removeEventListener("gyrex:gbp-sync-start", handleSyncStart);
+      window.removeEventListener("gyrex:gbp-synced", handleSynced);
+    };
   }, [queryClient]);
 
-  const runAnalysis = async () => {
+  const runAnalysis = useCallback(async (force: boolean = true) => {
     if (!activeLocationId) return;
     setRunningAnalysis(true);
     try {
-      const res = await fetch(`/api/local-seo/sync`, { method: "POST" });
-      if (res.ok) {
+      const res = await fetch(`/api/local-seo/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        setSyncNeedsReconnect(false);
+        if (typeof window !== "undefined") {
+          sessionStorage.setItem("gyrex_last_auto_sync", Date.now().toString());
+          sessionStorage.removeItem("gyrex_sync_reconnect_required");
+        }
         await queryClient.invalidateQueries({ queryKey: ["local-seo"] });
+      } else if (data?.code === "GBP_RECONNECT_REQUIRED") {
+        setSyncNeedsReconnect(true);
+        if (typeof window !== "undefined") {
+          sessionStorage.setItem("gyrex_last_auto_sync", Date.now().toString());
+          sessionStorage.setItem("gyrex_sync_reconnect_required", "1");
+        }
       }
     } catch (e) {
       console.error(e);
     } finally {
       setRunningAnalysis(false);
     }
-  };
+  }, [activeLocationId, queryClient]);
+
+  // Auto-sync when dashboard data is stale and no recent auto-sync has run in this session
+  useEffect(() => {
+    if (!connected || !activeLocationId || overviewLoading || runningAnalysis || autoSyncing || syncNeedsReconnect) {
+      return;
+    }
+    if (!isSyncStale(lastUpdated, AUTO_SYNC_STALE_MS)) {
+      return;
+    }
+    if (typeof window !== "undefined") {
+      const lastAutoSync = sessionStorage.getItem("gyrex_last_auto_sync");
+      if (lastAutoSync && Date.now() - Number(lastAutoSync) <= AUTO_SYNC_STALE_MS) {
+        return;
+      }
+    }
+    void runAnalysis(false);
+  }, [connected, activeLocationId, overviewLoading, lastUpdated, runningAnalysis, autoSyncing, syncNeedsReconnect, runAnalysis]);
 
   if (loading) {
     return (
@@ -131,7 +187,7 @@ export function LocalSeoDashboard() {
         <p className="text-gray-500 mb-8 max-w-lg mx-auto leading-relaxed">
           Our engine will sync your Google Business Profile data to generate a personalized action plan and performance dashboard.
         </p>
-        <Button onClick={runAnalysis} disabled={runningAnalysis} size="lg" className="bg-[#4F46E5] hover:bg-[#4338CA]">
+        <Button onClick={() => runAnalysis(true)} disabled={runningAnalysis} size="lg" className="bg-[#4F46E5] hover:bg-[#4338CA]">
           {runningAnalysis
             ? <><RefreshCw className="mr-2 h-5 w-5 animate-spin" />Syncing Data...</>
             : <><Zap className="mr-2 h-5 w-5" />Run First Analysis</>}
@@ -141,6 +197,7 @@ export function LocalSeoDashboard() {
   }
 
   const lastSyncedStr = lastUpdated ? String(lastUpdated) : null;
+  const isSyncing = runningAnalysis || autoSyncing;
 
   return (
     <div className="max-w-7xl mx-auto pb-16 space-y-6">
@@ -158,24 +215,35 @@ export function LocalSeoDashboard() {
           </p>
         </div>
         <div className="flex items-center gap-3">
-          <div className="inline-flex items-center gap-2 bg-emerald-50/90 text-emerald-700 px-3 py-1.5 rounded-full border border-emerald-100 text-xs font-medium">
-            <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
-            </span>
-            <span>Connected {lastSyncedStr ? (() => {
-              const diff = Date.now() - new Date(lastSyncedStr).getTime();
-              const h = Math.floor(diff / 3600000);
-              const m = Math.floor((diff % 3600000) / 60000);
-              return h > 0 ? `· ${h}h ago` : m > 0 ? `· ${m}m ago` : "· 2 months ago";
-            })() : "· 2 months ago"}</span>
-          </div>
+          {isSyncing ? (
+            <div className="inline-flex items-center gap-2 bg-indigo-50/90 text-indigo-700 px-3 py-1.5 rounded-full border border-indigo-100 text-xs font-medium">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              <span>Syncing data...</span>
+            </div>
+          ) : syncNeedsReconnect ? (
+            <a
+              href="/gbp"
+              className="inline-flex items-center gap-2 bg-amber-50/90 hover:bg-amber-100/80 text-amber-800 px-3 py-1.5 rounded-full border border-amber-200 text-xs font-medium transition-colors"
+              title="Google Business Profile authorization expired. Click to reconnect."
+            >
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+              <span>Sync paused · Reconnect Google</span>
+            </a>
+          ) : (
+            <div className="inline-flex items-center gap-2 bg-emerald-50/90 text-emerald-700 px-3 py-1.5 rounded-full border border-emerald-100 text-xs font-medium">
+              <span className="relative flex h-2 w-2">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+              </span>
+              <span>{formatLastSyncedLabel(lastSyncedStr)}</span>
+            </div>
+          )}
           <Button
-            onClick={runAnalysis}
-            disabled={runningAnalysis}
+            onClick={() => runAnalysis(true)}
+            disabled={isSyncing}
             className="bg-[#4F46E5] hover:bg-[#4338CA] text-white shadow-xs font-semibold px-4 py-2 rounded-xl text-xs flex items-center gap-2 transition-all cursor-pointer h-9"
           >
-            {runningAnalysis
+            {isSyncing
               ? <><RefreshCw className="w-3.5 h-3.5 animate-spin" />Syncing...</>
               : <><RefreshCw className="w-3.5 h-3.5" />Sync Data</>}
           </Button>
@@ -241,12 +309,12 @@ export function LocalSeoDashboard() {
                 <div>
                   <h2 className="text-lg font-bold text-gray-900 tracking-tight">Competitor Ranking & Intelligence</h2>
                   <p className="text-xs text-gray-400 mt-0.5">
-                    {overviewData?.primaryCategory || "Healthcare Practice"} · Google Maps Competitor Positioning & Ranking
+                    {overviewData?.primaryCategory || "Healthcare Practice"} · Observed Google Places API Positioning
                   </p>
                 </div>
               </div>
               <div className="text-xs text-gray-400 bg-gray-50/80 rounded-xl px-3 py-1.5 border border-gray-100 font-medium">
-                Google Places Ranking Engine
+                Places Search Visibility
               </div>
             </div>
             <div className="p-4 sm:p-6">

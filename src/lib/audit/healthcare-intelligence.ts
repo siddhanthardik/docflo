@@ -700,18 +700,88 @@ const GENERIC_GOOGLE_SLUGS = [
   "service",
 ];
 
+function extractCategoryLabel(item: unknown): string | null {
+  if (typeof item === "string") {
+    const trimmed = item.trim();
+    return trimmed ? trimmed : null;
+  }
+  if (item && typeof item === "object" && !Array.isArray(item)) {
+    const obj = item as Record<string, unknown>;
+    for (const key of ["displayName", "label", "title", "name"] as const) {
+      const val = obj[key];
+      if (typeof val === "string" && val.trim()) {
+        const cleaned = val.trim().replace(/^categories\/gcid:/i, "").replace(/_/g, " ").trim();
+        return cleaned || null;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Safely normalizes GBP / Places category inputs from any supported shape
+ * (string[], category object arrays, or { primaryCategory, additionalCategories })
+ * into a clean, deduplicated string[].
+ */
+export function normalizeGoogleCategories(input: unknown): string[] {
+  if (!input) return [];
+
+  const result: string[] = [];
+  const seen = new Set<string>();
+
+  const pushLabel = (label: string | null) => {
+    if (!label) return;
+    const key = label.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(label);
+    }
+  };
+
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      pushLabel(extractCategoryLabel(item));
+    }
+    return result;
+  }
+
+  if (typeof input === "string") {
+    pushLabel(extractCategoryLabel(input));
+    return result;
+  }
+
+  if (typeof input === "object") {
+    const obj = input as Record<string, unknown>;
+    if ("primaryCategory" in obj || "additionalCategories" in obj) {
+      if (obj.primaryCategory) {
+        pushLabel(extractCategoryLabel(obj.primaryCategory));
+      }
+      if (Array.isArray(obj.additionalCategories)) {
+        for (const extra of obj.additionalCategories) {
+          pushLabel(extractCategoryLabel(extra));
+        }
+      }
+      return result;
+    }
+    pushLabel(extractCategoryLabel(obj));
+  }
+
+  return result;
+}
+
 /**
  * 4-Tier Bulletproof Healthcare Specialty Detection Engine
  */
 export function detectSpeciality(
   businessName: string,
-  categories: string[] = [],
+  categories: unknown = [],
   address: string = "",
   primaryTypeSlug?: string | null,
   primaryTypeDisplayName?: string | null,
   reviewsText: string[] = []
 ): SpecialityBenchmark {
   const bName = (businessName || "").trim();
+  const normalizedCategories = normalizeGoogleCategories(categories);
   const fullCorpus = [bName, address, reviewsText.join(" ")].join(" ").toLowerCase();
 
   // ── Tier 1: Specific Google Places API Category Authority ──────────────────
@@ -754,7 +824,7 @@ export function detectSpeciality(
   }
 
   // ── Tier 2: Specific Google Places API Secondary Categories (types[]) ──────
-  const specificGoogleCategories = categories.filter(
+  const specificGoogleCategories = normalizedCategories.filter(
     (cat) => !GENERIC_GOOGLE_SLUGS.includes(cat.toLowerCase().trim())
   );
   if (specificGoogleCategories.length > 0) {

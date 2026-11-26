@@ -8,12 +8,51 @@ import { GbpPostsProvider } from "@/lib/google-providers/GbpPostsProvider";
 import { GbpQaProvider } from "@/lib/google-providers/GbpQaProvider";
 import { GoogleNormalizer } from "@/services/normalization/GoogleNormalizer";
 
+export interface SyncAllResult {
+  success: boolean;
+  skipped?: boolean;
+  partial?: boolean;
+  code?: "GBP_RECONNECT_REQUIRED";
+  message?: string;
+  lastSyncAt?: Date | null;
+}
+
 export class GoogleSyncEngine {
   /**
    * Syncs all Google data for a given doctor's connected accounts and creates database snapshots.
    */
-  static async syncAll(doctorId: string) {
-    const authResult = await getValidGbpAccessToken(doctorId);
+  static async syncAll(doctorId: string, options?: { force?: boolean }): Promise<SyncAllResult> {
+    const existingAccount = await prisma.gbpAccount.findFirst({ where: { doctorId } });
+    if (!existingAccount) {
+      throw new Error("No connected Google Business Profile found for this user.");
+    }
+
+    if (
+      !options?.force &&
+      existingAccount.lastSyncAt &&
+      Date.now() - existingAccount.lastSyncAt.getTime() < 5 * 60 * 1000
+    ) {
+      return {
+        success: true,
+        skipped: true,
+        lastSyncAt: existingAccount.lastSyncAt,
+      };
+    }
+
+    let authResult: Awaited<ReturnType<typeof getValidGbpAccessToken>> = null;
+    try {
+      authResult = await getValidGbpAccessToken(doctorId);
+    } catch (oauthErr: any) {
+      console.warn("[GoogleSyncEngine] OAuth token refresh failed:", oauthErr?.message || oauthErr);
+      return {
+        success: false,
+        partial: false,
+        code: "GBP_RECONNECT_REQUIRED",
+        message: "Google Business Profile authorization expired. Please reconnect your Google account.",
+        lastSyncAt: existingAccount.lastSyncAt,
+      };
+    }
+
     if (!authResult) {
       throw new Error("No connected Google Business Profile found for this user.");
     }
@@ -141,7 +180,17 @@ export class GoogleSyncEngine {
                gbpAccountId: account.id,
                locationId: account.locationId,
                date,
-               json: JSON.parse(JSON.stringify(normalizedCompetitors))
+               json: {
+                 sourceType: "sync_nearby",
+                 mode: "nearby",
+                 scope: "nearby",
+                 radiusMeters: 5000,
+                 keyword: primaryCategory,
+                 normalizedKeyword: primaryCategory.trim().toLowerCase(),
+                 queryUsed: primaryCategory,
+                 exactKeyword: primaryCategory,
+                 competitors: JSON.parse(JSON.stringify(normalizedCompetitors)),
+               },
              }
            });
         }
@@ -179,16 +228,17 @@ export class GoogleSyncEngine {
         console.warn("[GoogleSyncEngine] Failed to sync Q&A:", qaErr);
       }
 
+      const syncedAt = new Date();
       // Update lastSyncAt (do not overwrite locationName with the English profile title)
       await prisma.gbpAccount.update({
         where: { id: account.id },
         data: { 
-          lastSyncAt: new Date(),
+          lastSyncAt: syncedAt,
           // We intentionally do NOT update locationName here to prevent overwriting Google identifiers with human-readable titles.
         }
       });
 
-      return { success: true };
+      return { success: true, lastSyncAt: syncedAt };
     } catch (error: any) {
       console.error("Sync Engine Error:", error);
       throw new Error(`Sync Engine Failed: ${error.message}`);

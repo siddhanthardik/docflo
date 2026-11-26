@@ -3,11 +3,16 @@ export const revalidate = 0;
 
 import { NextResponse } from "next/server";
 import { getSessionData } from "@/lib/session";
-import { getValidGbpAccessToken } from "@/lib/gbp-auth";
 import { prisma } from "@/lib/prisma";
 import { GooglePlacesProvider } from "@/lib/google-providers/GooglePlacesProvider";
 import { GoogleNormalizer, NormalizedCompetitor } from "@/services/normalization/GoogleNormalizer";
 import { fetchPlaceDetails, resolveDoctorPlace, extractNeighborhood } from "@/lib/audit/google-places";
+import {
+  normalizeKeywordForCache,
+  findMatchingCompetitorCache,
+  extractCompetitorSnapshotList,
+  CompetitorSnapshotEnvelope,
+} from "@/lib/local-seo/competitor-cache";
 
 async function geocodeAddress(address: string, apiKey: string): Promise<{ lat: number; lng: number } | null> {
   if (!address.trim()) return null;
@@ -38,41 +43,62 @@ export async function GET(request: Request) {
     const customKeyword = searchParams.get("keyword")?.trim() || "";
     const scope = (searchParams.get("scope") || "local").toLowerCase() as "city" | "local" | "nearby";
 
-    const authResult = await getValidGbpAccessToken(session.doctorId);
-    if (!authResult) {
+    const account = await prisma.gbpAccount.findFirst({ where: { doctorId: session.doctorId } });
+    if (!account) {
       return NextResponse.json({ error: "No GBP Account connected" }, { status: 400 });
     }
-
-    const { account } = authResult;
     const apiKey = process.env.GOOGLE_PLACES_API_KEY || process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || "";
 
-    // 1. Fetch latest cached snapshot if available
-    const latestSnapshot = await prisma.competitorSnapshot.findFirst({
+    // 1. Check keyword- and scope-isolated cache if not forcing refresh
+    const normalizedCustomKeyword = customKeyword ? normalizeKeywordForCache(customKeyword) : "";
+    const cutoff24h = new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+    const recentSnapshots = await prisma.competitorSnapshot.findMany({
+      where: {
+        gbpAccountId: account.id,
+        date: { gte: cutoff24h },
+      },
+      orderBy: { date: "desc" },
+      take: 30,
+    });
+
+    if (!forceRefresh) {
+      const cacheHit = findMatchingCompetitorCache(recentSnapshots, {
+        gbpAccountId: account.id,
+        mode,
+        scope,
+        normalizedKeyword: normalizedCustomKeyword || undefined,
+        isDefaultQuery: !normalizedCustomKeyword,
+      });
+
+      if (cacheHit) {
+        const { snapshot, envelope } = cacheHit;
+        return NextResponse.json({
+          data: envelope.competitors,
+          source: "Observed Google Places API Position (Cached)",
+          sourceDetails: "Positions reflect previously observed Google Places API coordinate results for this exact query and scope.",
+          mode: envelope.mode,
+          scope: envelope.scope,
+          queryUsed: envelope.queryUsed,
+          exactKeyword: envelope.exactKeyword,
+          city: envelope.city ?? undefined,
+          neighborhood: envelope.neighborhood ?? undefined,
+          radiusMeters: envelope.mode === "nearby" ? (envelope.radiusMeters ?? 5000) : undefined,
+          scanTimestamp: new Date(snapshot.date).toISOString(),
+          lastUpdated: new Date(snapshot.date).toISOString(),
+        });
+      }
+    }
+
+    const latestSnapshot = recentSnapshots[0] || await prisma.competitorSnapshot.findFirst({
       where: { gbpAccountId: account.id },
       orderBy: { date: "desc" },
     });
 
-    const isCacheFresh = latestSnapshot && !forceRefresh && !customKeyword && (
-      (Date.now() - new Date(latestSnapshot.date).getTime()) < 24 * 60 * 60 * 1000 // 24 hours
-    );
-
-    // If cache is fresh and not forcing refresh or requesting custom keyword, return cached data directly
-    if (isCacheFresh && Array.isArray(latestSnapshot.json) && latestSnapshot.json.length > 0) {
-      return NextResponse.json({
-        data: latestSnapshot.json,
-        source: "Observed Google Places API Position (Cached)",
-        sourceDetails: "Positions reflect previously observed Google Places API coordinate results for this clinic location.",
-        mode,
-        radiusMeters: mode === "nearby" ? 5000 : undefined,
-        scanTimestamp: latestSnapshot.date.toISOString(),
-        lastUpdated: latestSnapshot.date.toISOString(),
-      });
-    }
-
     // Fallback to cache if no Google API key is configured
     if (!apiKey) {
       return NextResponse.json({
-        data: Array.isArray(latestSnapshot?.json) ? latestSnapshot.json : [],
+        data: extractCompetitorSnapshotList(latestSnapshot?.json),
         source: "Observed Google Places API Position (No API Key)",
         sourceDetails: "Positions reflect cached Google Places observations.",
         radiusMeters: 5000,
@@ -154,12 +180,13 @@ export async function GET(request: Request) {
     }
 
     if (!lat || !lng) {
-      if (Array.isArray(latestSnapshot?.json) && latestSnapshot.json.length > 0) {
+      const fallbackList = extractCompetitorSnapshotList(latestSnapshot?.json);
+      if (fallbackList.length > 0) {
         return NextResponse.json({
-          data: latestSnapshot.json,
+          data: fallbackList,
           source: "Cached Local SEO Data (Location Verification Required)",
           radiusMeters: 5000,
-          lastUpdated: latestSnapshot.date.toISOString(),
+          lastUpdated: latestSnapshot?.date?.toISOString() || null,
           warning: "Verified coordinates are missing from your Google Business Profile. Showing previously saved snapshot.",
         });
       }
@@ -235,14 +262,15 @@ export async function GET(request: Request) {
       console.warn("[Competitors] Google Places API call failed:", apiErr.message);
 
       // Graceful fallback: return previously saved valid snapshot if refresh fails
-      if (Array.isArray(latestSnapshot?.json) && latestSnapshot.json.length > 0) {
+      const fallbackList = extractCompetitorSnapshotList(latestSnapshot?.json);
+      if (fallbackList.length > 0) {
         return NextResponse.json({
-          data: latestSnapshot.json,
+          data: fallbackList,
           source: "Cached Local SEO Data (Live refresh unavailable)",
           mode,
           radiusMeters: isNearbyMode ? 5000 : undefined,
           clinicCoordinates: { lat, lng },
-          lastUpdated: latestSnapshot.date.toISOString(),
+          lastUpdated: latestSnapshot?.date?.toISOString() || null,
           warning: "Could not fetch fresh live data from Google Places. Displaying previously saved snapshot.",
         });
       }
@@ -291,10 +319,10 @@ export async function GET(request: Request) {
     const userRating = Number(insights.rating) || (typeof profileData?.rating === "number" ? profileData.rating : 4.9);
     const userReviews = Number(insights.user_ratings_total) || (typeof profileData?.reviewCount === "number" ? profileData.reviewCount : 0);
 
-    // Determine clinic's observed rank in Google Places results
-    const clinicIndexInResults = normalizedCompetitors.findIndex((c) => c.isYou);
-    const inTop20 = clinicIndexInResults !== -1;
-    const userRank = inTop20 ? clinicIndexInResults + 1 : null;
+    // Determine clinic's observed rank in Google Places results (raw API order)
+    const clinicMatch = normalizedCompetitors.find((c) => c.isYou);
+    const inTop20 = Boolean(clinicMatch);
+    const userRank = clinicMatch ? clinicMatch.rank : null;
 
     // 6. Ensure Clinic's own record (isYou: true) is preserved in the stored array for Opportunity Engine compatibility
     if (!inTop20) {
@@ -362,23 +390,32 @@ export async function GET(request: Request) {
       deduplicatedNormalized.push(item);
     }
 
-    // Re-index ranks for display if filtered in ranking mode
-    if (!isNearbyMode) {
-      deduplicatedNormalized.forEach((c, idx) => {
-        if (!c.isYou || inTop20) {
-          c.rank = idx + 1;
-        }
-      });
-    }
+    // Preserve original Google Places API positions without re-indexing after filtering or deduplication
 
-    // 8. Cache result in database as a direct JSON array (preserves Local SEO Opportunity Engine compatibility)
+    // 8. Cache result in database using structured envelope (preserves Opportunity Engine .competitors compatibility)
+    const effectiveQuery = isNearbyMode ? primaryCategory : queryToSearch;
+    const envelope: CompetitorSnapshotEnvelope<NormalizedCompetitor> = {
+      sourceType: isNearbyMode ? "sync_nearby" : "keyword_ranking",
+      mode: isNearbyMode ? "nearby" : "ranking",
+      scope,
+      keyword: effectiveQuery,
+      normalizedKeyword: normalizeKeywordForCache(effectiveQuery),
+      queryUsed: effectiveQuery,
+      exactKeyword: effectiveQuery,
+      isDefault: !customKeyword,
+      city: safeCity,
+      neighborhood: safeNeighborhood,
+      radiusMeters: isNearbyMode ? 5000 : (scope === "local" ? 5000 : 30000),
+      competitors: deduplicatedNormalized,
+    };
+
     try {
       await prisma.competitorSnapshot.create({
         data: {
           gbpAccountId: account.id,
           locationId: account.locationId || "",
           date: new Date(),
-          json: JSON.parse(JSON.stringify(deduplicatedNormalized)),
+          json: JSON.parse(JSON.stringify(envelope)),
         },
       });
     } catch (cacheErr) {

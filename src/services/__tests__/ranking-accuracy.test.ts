@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
-import { calculateSoLV } from "@/lib/audit/google-places";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { calculateSoLV, unifiedGeoGrid } from "@/lib/audit/google-places";
+import { GooglePlacesProvider } from "@/lib/google-providers/GooglePlacesProvider";
 import { GoogleNormalizer } from "@/services/normalization/GoogleNormalizer";
 
 describe("GYREX Phase 1 & Phase 2 Ranking Accuracy & Normalization", () => {
@@ -150,6 +151,129 @@ describe("GYREX Phase 1 & Phase 2 Ranking Accuracy & Normalization", () => {
       expect(pharmacy?.specialtyMismatch).toBe(true);
       expect(drRajeev?.specialtyMismatch).toBe(false);
       expect(drRajeev?.isPractitioner).toBe(true);
+    });
+
+    it("preserves raw Places API positions when specialtyMismatch items are filtered out (Defect 1)", () => {
+      const normalized = GoogleNormalizer.normalizeCompetitors(
+        mockPlaces,
+        28.5672,
+        77.2001,
+        "Dr. Vinay Kumar Rai",
+        "place_dr_vinay",
+        { maxDistanceMeters: 0, sortByDistance: false }
+      );
+
+      const filtered = normalized.filter((c) => c.isYou || !c.specialtyMismatch);
+      const drRajeev = filtered.find((c) => c.placeId === "place_dr_rajeev");
+      // Raw index in mockPlaces was 4 (1-based rank 5); dentist (#3) and pharmacy (#4) were removed
+      expect(drRajeev?.rank).toBe(5);
+    });
+  });
+
+  describe("GeoGrid Provider Standardization & Error Isolation (Defects 2, 3, 4)", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("excludes error nodes from SoLV denominator and distinguishes not_found from error", () => {
+      const nodes = [
+        ...Array.from({ length: 10 }, () => ({ rank: 1, found: true, status: "ok" as const })),
+        ...Array.from({ length: 10 }, () => ({ rank: 21, found: false, status: "not_found" as const })),
+        ...Array.from({ length: 5 }, () => ({ rank: null, found: false, status: "error" as const })),
+      ];
+      const result = calculateSoLV(nodes);
+      // 10 * 100 = 1000 over 20 valid nodes (20 * 100 = 2000) -> 50% (error nodes excluded)
+      expect(result.validNodes).toBe(20);
+      expect(result.errorCount).toBe(5);
+      expect(result.foundCount).toBe(10);
+      expect(result.unrankedCount).toBe(10);
+      expect(result.solv).toBe(50);
+      expect(result.scanStatus).toBe("partial_error");
+    });
+
+    it("handles all-error scan safely without reporting misleading 0% visibility", () => {
+      const nodes = Array.from({ length: 25 }, () => ({
+        rank: null,
+        found: false,
+        status: "error" as const,
+      }));
+      const result = calculateSoLV(nodes);
+      expect(result.solv).toBeNull();
+      expect(result.top3Coverage).toBeNull();
+      expect(result.top10Coverage).toBeNull();
+      expect(result.errorCount).toBe(25);
+      expect(result.validNodes).toBe(0);
+      expect(result.scanStatus).toBe("all_error");
+    });
+
+    it("standardizes unifiedGeoGrid on GooglePlacesProvider.searchTextCompetitors with exact keyword, error status, and Place ID precedence", async () => {
+      const spy = vi
+        .spyOn(GooglePlacesProvider, "searchTextCompetitors")
+        .mockImplementation(async (_q, lat) => {
+          // Simulate API failure on unbiased organic call (lat === null) and one grid point
+          if (lat === null) {
+            throw new Error("429 Quota exceeded");
+          }
+          return {
+            places: [
+              // Same name, WRONG placeId -> must NOT match when verifiedPlaceId is provided
+              { id: "wrong_hospital_id", displayName: { text: "Dr. Vinay Kumar Rai Hospital" } },
+              // Exact verified Place ID at position 2
+              { id: "verified_place_123", displayName: { text: "Pediatric Clinic" } },
+            ],
+          };
+        });
+
+      const gridResult = await unifiedGeoGrid(
+        "best pediatrician delhi", // No prepositions: must still use searchTextCompetitors verbatim
+        "Safdarjung Enclave, Delhi",
+        28.5672,
+        77.2001,
+        "Dr. Vinay Kumar Rai",
+        "test-api-key",
+        2, // 2x2 = 4 grid points + 1 organic = 5 calls
+        500,
+        "verified_place_123"
+      );
+
+      // 4 grid points + 1 unbiased call = 5 calls, all with exact unchanged keyword
+      expect(spy).toHaveBeenCalledTimes(5);
+      for (const call of spy.mock.calls) {
+        expect(call[0]).toBe("best pediatrician delhi");
+      }
+
+      // Verified Place ID matched at rank 2 (ignoring wrong_hospital_id at rank 1)
+      expect(gridResult.ranks).toHaveLength(4);
+      expect(gridResult.ranks[0]).toMatchObject({ rank: 2, found: true, status: "ok" });
+
+      // Organic call threw -> must be null, NOT rank 21
+      expect(gridResult.organicRank).toBeNull();
+    });
+
+    it("marks not_found as rank 21/not_found and API errors as null/error in unifiedGeoGrid", async () => {
+      let callCount = 0;
+      vi.spyOn(GooglePlacesProvider, "searchTextCompetitors").mockImplementation(async () => {
+        callCount++;
+        if (callCount === 1) {
+          return { places: [{ id: "other_clinic", displayName: { text: "Other Clinic" } }] };
+        }
+        throw new Error("Network timeout");
+      });
+
+      const gridResult = await unifiedGeoGrid(
+        "Pediatrician near me",
+        "Safdarjung Enclave",
+        28.5672,
+        77.2001,
+        "Dr. Vinay Kumar Rai",
+        "test-api-key",
+        1, // 1x1 grid = 1 grid point + 1 organic call
+        500,
+        "verified_place_123"
+      );
+
+      expect(gridResult.ranks[0]).toMatchObject({ rank: 21, found: false, status: "not_found" });
+      expect(gridResult.organicRank).toBeNull();
     });
   });
 });

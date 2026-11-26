@@ -86,10 +86,10 @@ export class GooglePlacesProvider {
    */
   static async searchTextCompetitors(
     textQuery: string,
-    latitude: number,
-    longitude: number,
+    latitude: number | null | undefined,
+    longitude: number | null | undefined,
     apiKey: string,
-    biasRadiusMeters: number = 30000,
+    biasRadiusMeters: number | null = 30000,
     maxResultCount: number = 20
   ) {
     const url = 'https://places.googleapis.com/v1/places:searchText';
@@ -115,7 +115,15 @@ export class GooglePlacesProvider {
     const payload: any = {
       textQuery,
       maxResultCount,
-      locationBias: {
+    };
+
+    if (
+      typeof latitude === 'number' &&
+      typeof longitude === 'number' &&
+      typeof biasRadiusMeters === 'number' &&
+      biasRadiusMeters > 0
+    ) {
+      payload.locationBias = {
         circle: {
           center: {
             latitude,
@@ -123,8 +131,8 @@ export class GooglePlacesProvider {
           },
           radius: biasRadiusMeters,
         },
-      },
-    };
+      };
+    }
 
     const res = await fetch(url, {
       method: 'POST',

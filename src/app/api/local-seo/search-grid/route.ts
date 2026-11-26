@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
 import { getSessionData } from "@/lib/session";
-import { getValidGbpAccessToken } from "@/lib/gbp-auth";
 import { prisma } from "@/lib/prisma";
-import { extractNeighborhood, unifiedGeoGrid, calculateCompositeRank, calculateSoLV } from "@/lib/audit/google-places";
+import { extractNeighborhood, unifiedGeoGrid, calculateCompositeRank, calculateSoLV, fetchPlaceDetails, resolveDoctorPlace } from "@/lib/audit/google-places";
 
 const GRID_SIZE = 5;
 const SPACING_METERS = 500;
@@ -19,12 +18,10 @@ export async function GET(request: Request) {
     const session = await getSessionData();
     if (!session) return new NextResponse("Unauthorized", { status: 401 });
 
-    const authResult = await getValidGbpAccessToken(session.doctorId);
-    if (!authResult) {
+    const account = await prisma.gbpAccount.findFirst({ where: { doctorId: session.doctorId } });
+    if (!account) {
       return NextResponse.json({ error: "No GBP Account connected" }, { status: 400 });
     }
-
-    const { account } = authResult;
 
     // Get default high-intent keyword if no keyword provided
     let targetKeyword = (searchKeyword || "").trim();
@@ -120,12 +117,10 @@ export async function POST(request: Request) {
     const session = await getSessionData();
     if (!session) return new NextResponse("Unauthorized", { status: 401 });
 
-    const authResult = await getValidGbpAccessToken(session.doctorId);
-    if (!authResult) {
+    const account = await prisma.gbpAccount.findFirst({ where: { doctorId: session.doctorId } });
+    if (!account) {
       return NextResponse.json({ error: "No GBP Account connected" }, { status: 400 });
     }
-
-    const { account } = authResult;
     const apiKey = process.env.GOOGLE_PLACES_API_KEY || "";
 
     if (!apiKey) {
@@ -140,28 +135,77 @@ export async function POST(request: Request) {
       orderBy: { date: "desc" },
     });
     const profileData = profileSnap?.json as any;
-    const businessName = profileData?.name || account.locationName || "Clinic";
+    const insights = (account.insightsData as any) || {};
+    const doctor = await prisma.doctor.findUnique({
+      where: { id: session.doctorId },
+      select: { clinicName: true, name: true },
+    });
+
+    const gbpTitle = insights.name || profileData?.name || account.locationName || "";
+    const doctorName = doctor?.name || "";
+    const clinicFacilityName = doctor?.clinicName || "";
+    const businessName = gbpTitle || doctorName || clinicFacilityName || "Clinic";
     const primaryCategory = (profileData?.primaryCategory || "doctor").trim();
     const defaultKeyword = `${primaryCategory} near me`;
     const searchKeyword = (body.keyword && typeof body.keyword === "string" && body.keyword.trim()) ? body.keyword.trim() : defaultKeyword;
-    const address = profileData?.address || "";
+    const address = insights.formattedAddress || profileData?.address || "";
+
+    // Resolve and verify clinic Place ID consistently with Competitor Insights
+    let verifiedPlaceId =
+      profileData?.placeId ||
+      insights?.placeId ||
+      (account.locationId && !account.locationId.includes("/") ? account.locationId : "") ||
+      "";
+    let placeData = null;
+    if (verifiedPlaceId) {
+      placeData = await fetchPlaceDetails(verifiedPlaceId);
+    }
+
+    const fullAddress = placeData?.formattedAddress || address;
 
     // Geocode address to get center lat/lng using unified extractNeighborhood
-    const extracted = await extractNeighborhood(address, apiKey);
+    const extracted = await extractNeighborhood(fullAddress, apiKey);
     if (!extracted) {
       return NextResponse.json({ error: "Could not determine clinic neighborhood. Please ensure your GBP profile has a valid address." }, { status: 400 });
     }
 
-    // Try to get exact clinic GPS
-    let centerLat = profileData?.lat || profileData?.location?.latitude;
-    let centerLng = profileData?.lng || profileData?.location?.longitude;
+    // Prioritize ground-truth GPS coordinates from verified Google Place / GBP
+    let centerLat =
+      (typeof placeData?.lat === "number" ? placeData.lat : null) ??
+      (typeof insights.location?.latitude === "number" ? insights.location.latitude : null) ??
+      profileData?.lat ??
+      profileData?.location?.latitude;
+    let centerLng =
+      (typeof placeData?.lng === "number" ? placeData.lng : null) ??
+      (typeof insights.location?.longitude === "number" ? insights.location.longitude : null) ??
+      profileData?.lng ??
+      profileData?.location?.longitude;
 
-    const { neighborhood, searchPhrase } = extracted;
+    const { searchPhrase } = extracted;
+
+    // Resolve Place ID and GPS via Google Places if still missing
+    if (!verifiedPlaceId || !centerLat || !centerLng) {
+      let resolved = gbpTitle ? await resolveDoctorPlace(gbpTitle, fullAddress) : null;
+      if (!resolved && doctorName && doctorName !== gbpTitle) {
+        resolved = await resolveDoctorPlace(doctorName, fullAddress);
+      }
+      if (!resolved && clinicFacilityName && clinicFacilityName !== gbpTitle) {
+        resolved = await resolveDoctorPlace(clinicFacilityName, fullAddress);
+      }
+
+      if (resolved) {
+        if (!verifiedPlaceId) verifiedPlaceId = resolved.placeId;
+        if ((!centerLat || !centerLng) && typeof resolved.lat === "number" && typeof resolved.lng === "number") {
+          centerLat = resolved.lat;
+          centerLng = resolved.lng;
+        }
+      }
+    }
 
     // If GPS missing from profile, geocode the address
     if (!centerLat || !centerLng) {
       try {
-        const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&key=${apiKey}`;
+        const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(fullAddress)}&key=${apiKey}`;
         const res = await fetch(url);
         const data = await res.json();
         if (data.results && data.results.length > 0) {
@@ -181,10 +225,6 @@ export async function POST(request: Request) {
     const requestSpacing = body.radiusStep ? parseInt(body.radiusStep, 10) : SPACING_METERS;
     const finalSpacing = isNaN(requestSpacing) ? SPACING_METERS : requestSpacing;
 
-    // Extract verified place ID from profile or insights
-    const insights = (account.insightsData as any) || {};
-    const verifiedPlaceId = profileData?.placeId || insights?.placeId || null;
-
     // Run unified 25-point GeoGrid around the exact clinic GPS
     const gridData = await unifiedGeoGrid(
       searchKeyword,
@@ -201,6 +241,23 @@ export async function POST(request: Request) {
     const compositeData = calculateCompositeRank(gridData.ranks, gridData.centroidRank, gridData.organicRank);
     const solvData = calculateSoLV(gridData.ranks);
 
+    // Do not persist an all-error scan to DB or report misleading 0% visibility
+    if (solvData.scanStatus === "all_error") {
+      return NextResponse.json(
+        {
+          error: "All Google Places API grid requests failed. Existing cached snapshots were preserved.",
+          data: {
+            grid: gridData.ranks,
+            solvData,
+            keyword: searchKeyword,
+            exactKeyword: searchKeyword,
+            verifiedPlaceId: verifiedPlaceId || null,
+          },
+        },
+        { status: 502 }
+      );
+    }
+
     // Save to DB
     await prisma.searchGridSnapshot.create({
       data: {
@@ -213,7 +270,7 @@ export async function POST(request: Request) {
         spacingMeters: finalSpacing,
         businessName,
         keyword: searchKeyword,
-        json: gridData.ranks, // Array of { lat, lng, row, col, rank, found }
+        json: gridData.ranks as any, // Array of { lat, lng, row, col, rank, found, status }
       },
     });
 
@@ -232,6 +289,7 @@ export async function POST(request: Request) {
         businessName,
         keyword: searchKeyword,
         exactKeyword: searchKeyword,
+        verifiedPlaceId: verifiedPlaceId || null,
         scanTimestamp: nowIso,
         cached: false,
         cacheAge: 0,
