@@ -415,7 +415,6 @@ export function CompetitorInsights() {
   const [refreshing, setRefreshing] = useState(false);
   const [showAll, setShowAll] = useState(true);
   const [expandedPlaceId, setExpandedPlaceId] = useState<string | null>(null);
-  const [showInstitutional, setShowInstitutional] = useState(false);
 
   // Collapse drawer when query changes
   useEffect(() => {
@@ -540,11 +539,10 @@ export function CompetitorInsights() {
     allRows.push(row);
   }
 
-  // Partition into Direct Specialty Peers (primary) and Institutional Visibility (secondary)
+  // Partition into Direct Specialty Peers (primary)
   // Review-gap calculations remain strictly anchored to Direct Specialty Peers
   const {
     directSpecialtyPeers,
-    institutionalPeers,
     youRow,
     competitorAhead,
     reviewsNeededToOvertake,
@@ -1071,76 +1069,10 @@ export function CompetitorInsights() {
           </button>
         )}
 
-        {/* ── SECONDARY COLLAPSIBLE SECTION: INSTITUTIONAL VISIBILITY ── */}
-        {institutionalPeers.length > 0 && (
-          <div className="bg-gray-50/70 rounded-2xl border border-gray-200/80 overflow-hidden mt-4">
-            <button
-              type="button"
-              onClick={() => setShowInstitutional((prev) => !prev)}
-              aria-expanded={showInstitutional}
-              className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-gray-100/60 transition-colors cursor-pointer"
-            >
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-bold text-gray-800">Institutional Visibility</span>
-                <span className="text-[11px] font-medium text-gray-500 bg-white px-2 py-0.5 rounded-full border border-gray-200/80">
-                  {institutionalPeers.length} {institutionalPeers.length === 1 ? "hospital / network" : "hospitals & networks"}
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-600">
-                <span>{showInstitutional ? "Hide" : "Show"}</span>
-                {showInstitutional ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-              </div>
-            </button>
-
-            {showInstitutional && (
-              <div className="p-3 pt-1 space-y-1.5 border-t border-gray-200/70">
-                <p className="text-[11px] text-gray-500 px-1 pb-1">
-                  Hospitals and multi-specialty institutions observed in Google Places results for &ldquo;{displayQuery}&rdquo; (excluded from direct doctor review-gap targets).
-                </p>
-                {institutionalPeers.map((inst, i) => (
-                  <div
-                    key={inst.placeId || `inst-${i}`}
-                    className="flex flex-col md:grid md:grid-cols-[1fr_75px_75px_175px_135px] gap-2 md:gap-x-4 px-3.5 py-2.5 bg-white rounded-xl border border-gray-100 items-center"
-                  >
-                    <div className="min-w-0 w-full flex items-center gap-2.5">
-                      <span className="text-[10px] font-semibold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200 shrink-0">
-                        Hospital
-                      </span>
-                      <span className="text-xs font-semibold text-gray-900 truncate">{inst.name}</span>
-                    </div>
-                    <div className="flex items-center justify-between md:justify-center w-full md:w-auto text-xs font-bold text-gray-800">
-                      <span className="text-gray-400 md:hidden font-medium">Rating</span>
-                      <span>{Number(inst.rating) > 0 ? `${Number(inst.rating).toFixed(1)}★` : "—"}</span>
-                    </div>
-                    <div className="flex items-center justify-between md:justify-center w-full md:w-auto text-xs font-semibold text-gray-700">
-                      <span className="text-gray-400 md:hidden font-medium">Reviews</span>
-                      <span>{(inst.reviewCount || 0).toLocaleString()}</span>
-                    </div>
-                    <div className="flex items-center justify-between md:justify-center w-full md:w-auto text-xs text-gray-500">
-                      <span className="text-gray-400 md:hidden font-medium">Distance</span>
-                      <span>{formatDistance(inst.distanceMeters)}</span>
-                    </div>
-                    <div className="flex items-center justify-between md:justify-center w-full md:w-auto">
-                      <span className="text-xs text-gray-400 md:hidden font-medium">Position</span>
-                      <RankBadge rank={inst.rank} />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Transparent Methodology & Scan Timestamp Footer */}
-        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 p-3 bg-gray-50/80 rounded-xl border border-gray-200/70 text-xs text-gray-500 mt-3">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <Info className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-            <span>
-              <strong>Observed Google Places API Position</strong> · Exact Query: &ldquo;<strong className="text-gray-900">{displayQuery}</strong>&rdquo;
-              {lastUpdated && ` · Scanned on ${new Date(lastUpdated).toLocaleDateString()} at ${new Date(lastUpdated).toLocaleTimeString()}`}
-            </span>
-          </div>
-          <span className="text-[11px] text-gray-400">
+        {/* Disclaimer Footer */}
+        <div className="flex items-center gap-2 p-3 bg-gray-50/80 rounded-xl border border-gray-200/70 text-[11px] text-gray-500 mt-3">
+          <Info className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+          <span>
             Consumer Google Maps SERP rankings may vary based on exact mobile GPS location
           </span>
         </div>
