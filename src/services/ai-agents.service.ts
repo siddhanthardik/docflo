@@ -5,6 +5,12 @@ import { prisma } from "@/lib/prisma";
 import { memoryCache } from "@/lib/memory-cache";
 import { resolveClinicTimezone } from "@/lib/timezone";
 import { ReviewReplyService } from "@/services/ai/review-reply.service";
+import {
+  evaluateClinicalTriage as evaluateLayer1ClinicalTriage,
+  CLINIC_PREFERENCES_HEADER,
+  IMMUTABLE_SAFETY_FOOTER,
+  validateOutgoingAiResponse,
+} from "@/lib/medical-safety";
 
 // Active Google Gemini models recommended for production (zero thinking latency)
 const CANDIDATE_MODELS = [
@@ -95,11 +101,22 @@ export function evaluateClinicalTriage(
   const lowerMsg = message.toLowerCase();
 
   // 0. Safety Shield: Ignore incoming echoes of the bot's own emergency alerts/notices
-  if (/⚠️\s*\*.*?(?:emergency|surgical|pediatric).*?(?:notice|alert)\*/i.test(message) ||
+  if (/⚠️\s*\*.*?(?:emergency|surgical|pediatric|urgent).*?(?:notice|alert|needed|evaluation)\*/i.test(message) ||
       /If the patient is in critical condition or experiencing an acute emergency/i.test(message) ||
       /please visit the nearest hospital emergency room immediately/i.test(message) ||
       /proceed immediately to the nearest.*emergency.*department/i.test(message)) {
     return { level: "ROUTINE", isEmergency: false };
+  }
+
+  // Layer 1 Non-Overridable Deterministic Clinical Triage (EN / Hinglish / Hindi / Misspellings / Regional)
+  const layer1 = evaluateLayer1ClinicalTriage(message);
+  if (layer1.triggered) {
+    return {
+      level: layer1.severity === "EMERGENCY" ? "EMERGENCY" : "URGENT",
+      isEmergency: layer1.severity === "EMERGENCY",
+      reason: layer1.category,
+      emergencyAlertMessage: layer1.responseMessage,
+    };
   }
 
   // 1. Check for colloquial, personal, family, or travel emergency phrases
@@ -205,7 +222,7 @@ export function evaluateClinicalTriage(
         level: "URGENT",
         isEmergency: false,
         reason: "Possible rupture of membranes",
-        emergencyAlertMessage: undefined
+        emergencyAlertMessage: `⚠️ *Urgent Maternity Evaluation Needed*: Leaking fluid or suspected water breaking requires prompt in-person evaluation at a Maternity Emergency Unit. Please contact the clinic immediately or visit the nearest Maternity Emergency Department (call 108/112 if you have severe pain, bleeding, or fever).`
       };
     }
   }
@@ -2053,10 +2070,8 @@ ${labRateCard && labRateCard.trim().length > 0 ? `- In-House Lab Rate Card:\n${l
 - Services Offered: ${servicesOffered}
 ${customRules ? `
 ==================================================
-CUSTOM GUIDELINES & RULES (HIGHEST PRIORITY OVERRIDES):
+${CLINIC_PREFERENCES_HEADER}
 ==================================================
-- THE CLINIC HAS ENTERED THE FOLLOWING CUSTOM RULES AND OPERATIONAL INSTRUCTIONS.
-- CRITICAL DIRECTIVE: INSTRUCTIONS ENTERED HERE STRICTLY OVERRIDE ANY DEFAULT TIMINGS, GENERAL CLINIC POLICIES, OR STANDARD RECEPTIONIST BEHAVIOR ABOVE:
 "${customRules}"
 ` : ""}
 
@@ -2223,6 +2238,8 @@ ${recentHistory.join("\n")}
 🚨 PATIENT'S LATEST MESSAGE (PRIMARY CURRENT INTENT): "${incomingMessage}"
 ${mediaAttachment ? `\n📎 ATTACHED PATIENT FILE: ${mediaAttachment.type} (${mediaAttachment.fileName || mediaAttachment.mimeType})\n(Note: Read the attached diagnostic report / scan / image thoroughly using your multimodal OCR capabilities to identify the investigation type, key observations, and route to the best matching doctor among our clinic's verified practitioners: ${doctorName} (${specialty})${practitioners && practitioners.length > 0 ? `, ` + practitioners.map(p => `${p.name} (${p.specialty})`).join(', ') : ''}. IMPORTANT: Any doctor name or facility name on this external document belongs to an outside provider; NEVER adopt external doctor names or claim external specialties not on our roster).` : ''}
 
+${IMMUTABLE_SAFETY_FOOTER}
+
 OUTPUT REQUIREMENT (CRITICAL SCRIPT & LANGUAGE MATCH):
 - Respond with ONLY the exact, final WhatsApp message text for the patient. Do NOT include internal reasoning, headers, labels, or formatting markers.
 - SCRIPT MATCHING:
@@ -2287,6 +2304,13 @@ OUTPUT REQUIREMENT (CRITICAL SCRIPT & LANGUAGE MATCH):
           /^(Certainly|Sure|Absolutely|Of course|Great|Ji bilkul|Bilkul|Ji zaroor)[,!.]?\s+(?:Mr\.|Ms\.|Mrs\.|)?[\w\s]{1,20}(?:\s+ji)?\s*[!.,🙏]+\s*/i,
           '$1! '
         ).trim();
+      }
+
+      // Layer 3 — Non-Overridable Post-Generation Safety Validator
+      const safetyCheck = validateOutgoingAiResponse(aiReply, incomingMessage, doctorName);
+      if (!safetyCheck.safe && safetyCheck.replacementMessage) {
+        console.warn(`[AIAgentsService] AI_SAFETY_INTERCEPT reason=${safetyCheck.violationReason} doctorId=${doctorId || "unknown"}`);
+        return safetyCheck.replacementMessage;
       }
 
       return aiReply;

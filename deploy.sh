@@ -17,15 +17,14 @@ npx prisma generate
 echo "🏗️ Building the Next.js App for Production..."
 npm run build
 
-# 4. Start/Restart with PM2
-echo "🔄 Starting PM2 process named 'gyrex' on port 3007..."
-# Check if PM2 has gyrex running already
-if pm2 list | grep -q "gyrex"; then
-  pm2 reload gyrex
-else
-  pm2 start ecosystem.config.cjs
-  pm2 save
+# 4. Stop-then-Start with PM2 (NEVER use pm2 reload — overlapping workers cause Baileys 440 socket conflicts!)
+echo "🔄 Performing single-owner stop-then-start for PM2 process 'docflo' on port 5008..."
+if pm2 describe docflo >/dev/null 2>&1; then
+  pm2 stop docflo
+  pm2 delete docflo
 fi
+pm2 start ecosystem.config.cjs --only docflo
+pm2 save
 
 echo "✅ Deployment Successful!"
 echo ""

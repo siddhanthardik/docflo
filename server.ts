@@ -18,12 +18,15 @@ const handle = app.getRequestHandler();
 
 import { GbpPostPublisherService } from "./src/services/gbp-post-publisher.service";
 
-app.prepare().then(() => {
-  console.log("Next.js started. WhatsApp Manager is ready in the main process.");
+app.prepare().then(async () => {
+  console.log("Next.js started. Booting single-owner WhatsApp Manager in main process.");
 
-  // Boot all saved WhatsApp sessions (Superadmin + Clinics) and activate 24/7 Watchdog
-  whatsappManager.autoConnectAll();
-  whatsappManager.startWatchdog();
+  // Boot single-owner WhatsApp Manager (acquires dedicated PostgreSQL advisory lock before opening sockets)
+  if (process.env.WA_PAUSED === "true") {
+    console.warn("[Server] WA_PAUSED=true — WhatsApp Manager will remain paused (0 sockets opened).");
+  } else {
+    await whatsappManager.startOwnerProcess();
+  }
 
   // Background sweep for scheduled GBP posts (runs every 2 minutes)
   const runGbpSweep = async () => {
@@ -35,10 +38,10 @@ app.prepare().then(() => {
   };
 
   // Run on startup and every 2 minutes
-  setTimeout(runGbpSweep, 5000);
-  setInterval(runGbpSweep, 2 * 60 * 1000);
+  const gbpStartupTimer = setTimeout(runGbpSweep, 5000);
+  const gbpIntervalTimer = setInterval(runGbpSweep, 2 * 60 * 1000);
 
-  createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
     try {
       const parsedUrl = parse(req.url!, true);
       await handle(req, res, parsedUrl);
@@ -55,5 +58,37 @@ app.prepare().then(() => {
     .listen(port, () => {
       console.log(`> Ready on http://${hostname}:${port}`);
     });
+
+  // Graceful shutdown: cleanly end Baileys sockets (NEVER logout), release PG advisory locks, close HTTP server
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Server] Received ${signal}. Initiating graceful single-owner shutdown...`);
+    clearTimeout(gbpStartupTimer);
+    clearInterval(gbpIntervalTimer);
+
+    const forceExitTimer = setTimeout(() => {
+      console.error("[Server] Graceful shutdown timed out after 12s; forcing exit.");
+      process.exit(1);
+    }, 12_000);
+    if (forceExitTimer.unref) forceExitTimer.unref();
+
+    try {
+      await whatsappManager.gracefulShutdown(signal);
+    } catch (err) {
+      console.error("[Server] WhatsApp graceful shutdown error:", err);
+    }
+
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    clearTimeout(forceExitTimer);
+    console.log("[Server] Graceful shutdown complete.");
+    process.exit(0);
+  };
+
+  process.once("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+  process.once("SIGINT", () => void gracefulShutdown("SIGINT"));
 });
 

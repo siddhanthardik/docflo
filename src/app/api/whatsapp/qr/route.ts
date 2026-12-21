@@ -31,7 +31,10 @@ export async function GET(req: Request) {
 
     if (state.status === "SCAN_QR" && state.qr) {
       const qrDataUrl = await QRCode.toDataURL(state.qr);
-      return NextResponse.json({ status: "SCAN_QR", qr: qrDataUrl, hasSavedSession: false }, { status: 200 });
+      return NextResponse.json(
+        { status: "SCAN_QR", qr: qrDataUrl, hasSavedSession: false },
+        { status: 200, headers: { "Cache-Control": "no-store, no-cache, must-revalidate" } }
+      );
     }
 
     if (state.status === "CONNECTING") {
