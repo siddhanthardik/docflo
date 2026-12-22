@@ -1,13 +1,18 @@
+// C2: Load .env before reading PORT, TZ, or DATABASE_URL (never prints secrets)
+import "dotenv/config";
+
 // Enforce Asia/Kolkata timezone default across Node process on Linux servers
 process.env.TZ = process.env.TZ || "Asia/Kolkata";
+
+// C1: Ensure globalThis.AsyncLocalStorage is available before any Next.js 16 App Router transitive imports
+import { AsyncLocalStorage } from "node:async_hooks";
+if (!(globalThis as any).AsyncLocalStorage) {
+  (globalThis as any).AsyncLocalStorage = AsyncLocalStorage;
+}
 
 import { createServer } from "http";
 import { parse } from "url";
 import next from "next";
-
-// This custom server ensures the WhatsApp Manager runs in the main Node process
-// instead of being instantiated in separate Next.js worker threads (App Router).
-import { whatsappManager } from "./src/lib/whatsapp-manager";
 
 const dev = process.env.NODE_ENV !== "production";
 const hostname = "localhost";
@@ -16,13 +21,18 @@ const port = parseInt(process.env.PORT || "3000", 10);
 const app = next({ dev, hostname, port });
 const handle = app.getRequestHandler();
 
-import { GbpPostPublisherService } from "./src/services/gbp-post-publisher.service";
-
 app.prepare().then(async () => {
   console.log("Next.js started. Booting single-owner WhatsApp Manager in main process.");
 
+  // Dynamically import after app.prepare() so Next.js 16 server runtime is fully initialized
+  const { whatsappManager } = await import("./src/lib/whatsapp-manager");
+  const { GbpPostPublisherService } = await import("./src/services/gbp-post-publisher.service");
+
   // Boot single-owner WhatsApp Manager (acquires dedicated PostgreSQL advisory lock before opening sockets)
-  if (process.env.WA_PAUSED === "true") {
+  if (process.env.WA_LOCAL_MOCK_MODE === "true" && process.env.NODE_ENV !== "production") {
+    console.warn("[Server] WA_LOCAL_MOCK_MODE=true — Running in SAFE LOCAL MOCK MODE (0 real Baileys sockets, 0 real WhatsApp traffic).");
+    await whatsappManager.startLocalMockMode();
+  } else if (process.env.WA_PAUSED === "true") {
     console.warn("[Server] WA_PAUSED=true — WhatsApp Manager will remain paused (0 sockets opened).");
   } else {
     await whatsappManager.startOwnerProcess();
@@ -80,8 +90,19 @@ app.prepare().then(async () => {
       console.error("[Server] WhatsApp graceful shutdown error:", err);
     }
 
+    // L1: Drain keep-alive HTTP connections cleanly so Caddy sockets do not stall shutdown
     await new Promise<void>((resolve) => {
-      server.close(() => resolve());
+      const drainTimer = setTimeout(() => {
+        (server as any).closeAllConnections?.();
+        resolve();
+      }, 3_000);
+      if (drainTimer.unref) drainTimer.unref();
+
+      server.close(() => {
+        clearTimeout(drainTimer);
+        resolve();
+      });
+      (server as any).closeIdleConnections?.();
     });
     clearTimeout(forceExitTimer);
     console.log("[Server] Graceful shutdown complete.");

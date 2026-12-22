@@ -1,10 +1,20 @@
 import { describe, it, expect, vi } from 'vitest';
 import { EventEmitter } from 'events';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import {
   WhatsAppOwnerLock,
   hashDoctorIdToInt32,
   type PgLockClient,
 } from '@/lib/whatsapp-owner-lock';
+import {
+  writePauseMarker,
+  readPauseMarker,
+  clearPauseMarker,
+  backupCredsAtomically,
+  ensureHealthyCredsOrRecover,
+} from '@/lib/whatsapp-session-safety';
 import {
   classifyDisconnect,
   isWatchdogEligible,
@@ -456,5 +466,122 @@ describe('P0-6: PHI Log Redaction', () => {
     });
     expect(errInfo.statusCode).toBe(405);
     expect(errInfo.errorMessage).not.toContain('9876543210');
+  });
+});
+
+describe('P0 Hardening (H1 / H2 / H3): Pause Persistence, Clinic Lock Isolation & Atomic Creds Recovery', () => {
+  it('H1: persists 403/terminal pause markers across restarts until explicit operator clear', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gyrex-h1-'));
+    try {
+      expect(readPauseMarker(tmpDir)).toBeNull();
+      writePauseMarker(tmpDir, {
+        state: 'AUTHENTICATION_REQUIRED',
+        statusCode: 403,
+        reason: 'BAILEYS_403_FORBIDDEN_MANUAL_CHECK',
+      });
+
+      const persisted = readPauseMarker(tmpDir);
+      expect(persisted).not.toBeNull();
+      expect(persisted?.state).toBe('AUTHENTICATION_REQUIRED');
+      expect(persisted?.statusCode).toBe(403);
+
+      expect(clearPauseMarker(tmpDir)).toBe(true);
+      expect(readPauseMarker(tmpDir)).toBeNull();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('H2: releasing one clinic advisory lock does NOT release another clinic lock', async () => {
+    const unlockedKeys: unknown[] = [];
+    const mockClient = new MockPgClient(true);
+    const origQuery = mockClient.query.bind(mockClient);
+    mockClient.query = async (sql: string, params?: unknown[]) => {
+      if (sql.includes('pg_advisory_unlock(')) {
+        unlockedKeys.push(params);
+      }
+      return origQuery(sql, params);
+    };
+
+    const lock = new WhatsAppOwnerLock({
+      connectionString: 'postgresql://localhost:5432/docflo',
+      clientFactory: () => mockClient,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    await lock.acquireGlobalOwnerLock();
+    await lock.acquireClinicLock('cmsemyxff004pkk684ge6vig7');
+    await lock.acquireClinicLock('cmrx15klb0000kk6v86xc7jyt');
+
+    await lock.releaseClinicLock('cmsemyxff004pkk684ge6vig7');
+    expect(lock.hasClinicLock('cmsemyxff004pkk684ge6vig7')).toBe(false);
+    expect(lock.hasClinicLock('cmrx15klb0000kk6v86xc7jyt')).toBe(true);
+    expect(unlockedKeys.length).toBe(1);
+    await lock.releaseAll();
+  });
+
+  it('H3: recovers truncated creds.json atomically from creds.json.bak without overwriting healthy creds', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gyrex-h3-'));
+    try {
+      const credsPath = path.join(tmpDir, 'creds.json');
+      const goodPayload = JSON.stringify({ registered: true, me: { id: '910000000001@s.whatsapp.net' } });
+      fs.writeFileSync(credsPath, goodPayload, 'utf8');
+
+      // Healthy creds untouched and initial creds.json.bak seeded automatically on first boot
+      const origStat = fs.readFileSync(credsPath, 'utf8');
+      expect(fs.existsSync(path.join(tmpDir, 'creds.json.bak'))).toBe(false);
+      expect(ensureHealthyCredsOrRecover(tmpDir)).toEqual({ status: 'HEALTHY' });
+      expect(fs.existsSync(path.join(tmpDir, 'creds.json.bak'))).toBe(true);
+      expect(fs.readFileSync(credsPath, 'utf8')).toBe(origStat);
+      expect(fs.readFileSync(path.join(tmpDir, 'creds.json.bak'), 'utf8')).toBe(goodPayload);
+      expect(backupCredsAtomically(tmpDir)).toBe(true);
+
+      // Simulate mid-write crash truncating creds.json
+      fs.writeFileSync(credsPath, '{"registered": tr', 'utf8');
+      // Corrupt creds must NEVER overwrite good creds.json.bak
+      expect(backupCredsAtomically(tmpDir)).toBe(false);
+      expect(fs.readFileSync(path.join(tmpDir, 'creds.json.bak'), 'utf8')).toBe(goodPayload);
+
+      // Boot recovery restores creds.json atomically from creds.json.bak
+      expect(ensureHealthyCredsOrRecover(tmpDir)).toEqual({ status: 'RECOVERED_FROM_BACKUP' });
+      expect(JSON.parse(fs.readFileSync(credsPath, 'utf8'))).toEqual(JSON.parse(goodPayload));
+
+      // If BOTH creds.json and creds.json.bak are corrupt -> returns CORRUPT_OR_MISSING for quarantine
+      fs.writeFileSync(credsPath, '{bad', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'creds.json.bak'), '{bad', 'utf8');
+      expect(ensureHealthyCredsOrRecover(tmpDir)).toEqual({
+        status: 'CORRUPT_OR_MISSING',
+        reason: 'corrupted_creds_json',
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Fix 1 & Fix 3: QR GET never passes operatorResume, POST requires auth/entitlement, and deploy.sh enforces strict failure guards', () => {
+    const qrRouteSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/app/api/whatsapp/qr/route.ts'),
+      'utf8'
+    );
+    const getSection = qrRouteSrc.slice(qrRouteSrc.indexOf('export async function GET'), qrRouteSrc.indexOf('export async function POST'));
+    const postSection = qrRouteSrc.slice(qrRouteSrc.indexOf('export async function POST'), qrRouteSrc.indexOf('export async function DELETE'));
+    const deleteSection = qrRouteSrc.slice(qrRouteSrc.indexOf('export async function DELETE'));
+
+    // GET ?action=connect must NEVER pass operatorResume: true
+    expect(getSection).not.toContain('operatorResume');
+    // POST must enforce entitlementGuard and pass operatorResume: true
+    expect(postSection).toContain('entitlementGuard');
+    expect(postSection).toContain('operatorResume: true');
+    // DELETE must enforce auth and entitlementGuard
+    expect(deleteSection).toContain('getSessionData');
+    expect(deleteSection).toContain('entitlementGuard');
+
+    // deploy.sh safety verification (static check, never executed)
+    const deploySrc = fs.readFileSync(path.resolve(process.cwd(), 'deploy.sh'), 'utf8');
+    expect(deploySrc).toMatch(/^#!\/bin\/bash\r?\nset -euo pipefail/m);
+    expect(deploySrc).not.toMatch(/^\s*pm2\s+reload\b/m);
+    expect(deploySrc).not.toContain('planmyhospital.com');
+    expect(deploySrc.indexOf('npm run build')).toBeLessThan(deploySrc.indexOf('pm2 stop docflo'));
+    expect(deploySrc).toContain('sleep 6');
   });
 });

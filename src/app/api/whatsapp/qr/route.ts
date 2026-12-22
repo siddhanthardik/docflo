@@ -17,7 +17,7 @@ export async function GET(req: Request) {
     const url = new URL(req.url);
     const action = url.searchParams.get("action");
 
-    // 1. If explicit connect requested (or forced refresh)
+    // 1. If explicit connect requested via GET (NEVER clears persisted .wa_paused.json — explicit POST required to resume restricted/403 clinics)
     if (action === "connect") {
       whatsappManager.connect(doctorId).catch((e) => console.error("[WhatsApp QR] Explicit connect error:", e));
     }
@@ -69,7 +69,7 @@ export async function POST(req: Request) {
   if (block) return block;
 
   try {
-    whatsappManager.connect(doctorId, { force: true }).catch((e) => {
+    whatsappManager.connect(doctorId, { force: true, operatorResume: true }).catch((e) => {
       console.error("[WhatsApp QR] Explicit connect error:", e);
     });
 
@@ -83,6 +83,9 @@ export async function POST(req: Request) {
 export async function DELETE(req: Request) {
   const { doctorId } = await getSessionData();
   if (!doctorId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+  const block = await entitlementGuard(doctorId, req, { module: "WHATSAPP_CRM" });
+  if (block) return block;
 
   await whatsappManager.logout(doctorId);
   return NextResponse.json({ success: true });

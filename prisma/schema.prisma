@@ -75,6 +75,7 @@ model Doctor {
   aiTokenLogs            AiTokenLog[]
   supportTickets         SupportTicket[]
   vaccineRecords         PatientVaccineRecord[]
+  whatsappOutbox         WhatsAppOutbox[]
 
   // Review Automation Settings
   reviewAutomationEnabled       Boolean @default(true)
@@ -395,11 +396,56 @@ model ChatMessage {
   senderName     String?
   createdAt      DateTime         @default(now())
   readAt         DateTime?
+  waMessageId    String?          @unique
+  deliveryStatus String?
+  deliveredAt    DateTime?
   conversation   Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
   @@index([conversationId, senderName, createdAt(sort: Desc)])
+  @@index([conversationId, deliveryStatus])
   @@index([createdAt])
   @@map("chat_messages")
+}
+
+enum WhatsAppOutboxStatus {
+  PENDING
+  SENDING
+  RETRY_WAIT
+  SENT
+  DELIVERY_UNCERTAIN
+  FAILED
+  CANCELLED
+}
+
+model WhatsAppOutbox {
+  id              String               @id @default(cuid())
+  doctorId        String
+  conversationId  String?
+  chatMessageId   String?
+  idempotencyKey  String               @unique
+  recipientPhone  String
+  recipientJid    String?
+  senderName      String?
+  payload         Json
+  status          WhatsAppOutboxStatus @default(PENDING)
+  attempts        Int                  @default(0)
+  maxAttempts     Int                  @default(5)
+  nextAttemptAt   DateTime             @default(now())
+  leaseUntil      DateTime?
+  ownerInstanceId String?
+  waMessageId     String?
+  lastError       String?
+  sentAt          DateTime?
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  doctor Doctor @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([doctorId, status, nextAttemptAt])
+  @@index([doctorId, waMessageId])
+  @@index([status, leaseUntil])
+  @@map("whatsapp_outbox")
 }
 
 model AIAgentFeedback {

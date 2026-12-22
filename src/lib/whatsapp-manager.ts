@@ -43,8 +43,29 @@ import {
   validateOutgoingAiResponse,
   SAFE_HUMAN_TAKEOVER_MINUTES,
 } from '@/lib/medical-safety';
+import {
+  writePauseMarker,
+  readPauseMarker,
+  clearPauseMarker,
+  backupCredsAtomically,
+  ensureHealthyCredsOrRecover,
+} from '@/lib/whatsapp-session-safety';
+import {
+  WhatsAppOutboxDispatcher,
+  MediaSourceUnavailableError,
+  isOutboxEnabled,
+  buildOutboxIdempotencyKey,
+  type OutboxRow,
+  type OutboxPayload,
+} from '@/lib/whatsapp-outbox';
+import {
+  isAppendSyncEnabled,
+  evaluateAppendMessage,
+  persistInboundWithDeduplication,
+} from '@/lib/whatsapp-inbound-sync';
 
 const ALLOWED_SESSION_ID_REGEX = /^(PLATFORM_SUPERADMIN|c[a-z0-9]{20,32})$/;
+const PENDING_INTENT_TTL_MS = 15 * 60 * 1000; // M1: 15-minute TTL for staff pending intents
 
 // Obfuscate directory resolution from Next.js Turbopack / Webpack static file tracer
 function getAuthBaseDir(): string {
@@ -69,18 +90,6 @@ export function getDoctorSessionDir(doctorId: string): string {
   return resolved;
 }
 
-function atomicWriteFileSync(filePath: string, content: string): void {
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  const fd = fs.openSync(tmpPath, 'w', 0o600);
-  try {
-    fs.writeSync(fd, content, 0, 'utf8');
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmpPath, filePath);
-}
-
 class WhatsAppManager {
   private sockets: Map<string, ReturnType<typeof makeWASocket>> = new Map();
   private qrCodes: Map<string, string> = new Map(); // doctorId -> QR string
@@ -99,7 +108,9 @@ class WhatsAppManager {
 
   // Single-owner PostgreSQL advisory lock, socket generation guard, tracked timers & health states (P0)
   private ownerLock: WhatsAppOwnerLock;
+  private outboxDispatcher: WhatsAppOutboxDispatcher;
   private isShuttingDown = false;
+  private mockOwnerActive = false;
   private socketGeneration: Map<string, number> = new Map();
   private reconnectTimers: Map<string, NodeJS.Timeout> = new Map();
   private clinicHealthState: Map<string, ClinicConnectionHealthState> = new Map();
@@ -122,29 +133,73 @@ class WhatsAppManager {
     createdAt: number;
   }> = new Map();
 
-  // Holds mid-flight booking or schedule disruption intents (doctorPhone -> intent)
-  private pendingIntents: Map<string, 
-    | {
-        type: 'AWAITING_PHONE';
-        patientName: string;
-        dateStr: string;
-        timeStr: string;
-        candidates?: Array<{ id: string; firstName: string; lastName: string; phone: string; lastVisit?: Date | null }>;
-      }
-    | {
-        type: 'AWAITING_SELECTION';
-        patientName: string;
-        dateStr: string;
-        timeStr: string;
-        candidates: Array<{ id: string; firstName: string; lastName: string; phone: string; lastVisit?: Date | null }>;
-      }
-    | {
-        type: 'AWAITING_SCHEDULE_CONFIRMATION';
-        action: 'DELAY' | 'CANCEL' | 'PAUSE';
-        delayMinutes?: number;
-        impactedAptIds: string[];
-      }
+  // Holds mid-flight booking or schedule disruption intents (`${doctorId}:${last10}` -> intent with 15m TTL)
+  private pendingIntents: Map<string,
+    (
+      | {
+          type: 'AWAITING_PHONE';
+          patientName: string;
+          dateStr: string;
+          timeStr: string;
+          candidates?: Array<{ id: string; firstName: string; lastName: string; phone: string; lastVisit?: Date | null }>;
+        }
+      | {
+          type: 'AWAITING_SELECTION';
+          patientName: string;
+          dateStr: string;
+          timeStr: string;
+          candidates: Array<{ id: string; firstName: string; lastName: string; phone: string; lastVisit?: Date | null }>;
+        }
+      | {
+          type: 'AWAITING_SCHEDULE_CONFIRMATION';
+          action: 'DELAY' | 'CANCEL' | 'PAUSE';
+          delayMinutes?: number;
+          impactedAptIds: string[];
+        }
+    ) & { createdAt: number }
   > = new Map();
+
+  // M1: Tenant-scoped pending intent helpers with 15-minute TTL eviction
+  private getActivePendingIntent(doctorId: string, rawPhone: string) {
+    const key = this.getTenantPhoneKey(doctorId, rawPhone);
+    const intent = this.pendingIntents.get(key);
+    if (!intent) return undefined;
+    if (Date.now() - intent.createdAt > PENDING_INTENT_TTL_MS) {
+      this.pendingIntents.delete(key);
+      waLogInfo('PENDING_INTENT_EXPIRED', { doctorId, phoneHash: redactPhoneHash(rawPhone) });
+      return undefined;
+    }
+    return intent;
+  }
+
+  private setActivePendingIntent(
+    doctorId: string,
+    rawPhone: string,
+    intent:
+      | {
+          type: 'AWAITING_PHONE';
+          patientName: string;
+          dateStr: string;
+          timeStr: string;
+          candidates?: Array<{ id: string; firstName: string; lastName: string; phone: string; lastVisit?: Date | null }>;
+        }
+      | {
+          type: 'AWAITING_SELECTION';
+          patientName: string;
+          dateStr: string;
+          timeStr: string;
+          candidates: Array<{ id: string; firstName: string; lastName: string; phone: string; lastVisit?: Date | null }>;
+        }
+      | {
+          type: 'AWAITING_SCHEDULE_CONFIRMATION';
+          action: 'DELAY' | 'CANCEL' | 'PAUSE';
+          delayMinutes?: number;
+          impactedAptIds: string[];
+        }
+  ) {
+    const key = this.getTenantPhoneKey(doctorId, rawPhone);
+    this.pendingIntents.set(key, { ...intent, createdAt: Date.now() });
+  }
 
   private processedMessageIds: Map<string, number> = new Map(); // msgId -> timestamp (5m TTL)
 
@@ -384,15 +439,247 @@ class WhatsAppManager {
         waLogInfo('OWNER_LOCK_ACQUIRED_BOOTING_SESSIONS');
         await this.autoConnectAll();
         this.startWatchdog();
+        if (isOutboxEnabled()) {
+          this.outboxDispatcher.start();
+        }
       },
       onLockLost: async (reason) => {
         await this.fenceAllSockets(reason);
       },
     });
+
+    this.outboxDispatcher = new WhatsAppOutboxDispatcher({
+      isOwnerActive: () => this.isOwnerActive(),
+      getClinicHealthState: (doctorId) =>
+        this.clinicHealthState.get(doctorId) ??
+        (this.isConnected(doctorId) ? 'CONNECTED_HEALTHY' : 'DISCONNECTED'),
+      isClinicSocketReady: (doctorId) => this.isConnected(doctorId),
+      sendViaSocket: async (row) => this.executeRawSocketSend(row),
+    });
+  }
+
+  // Ephemeral in-memory buffers for Gyrex-generated business docs (invoices/receipts) ONLY during immediate send.
+  // Never persisted to PostgreSQL WhatsAppOutbox; deleted immediately in finally.
+  private ephemeralMediaBuffers: Map<string, Buffer> = new Map();
+
+  // Single low-level Baileys transmission point invoked by WhatsAppOutboxDispatcher (H5).
+  // Enforces owner lock, socket presence, and anti-ban warm-up/pacing.
+  private async executeRawSocketSend(row: OutboxRow): Promise<{ waMessageId: string | null; sentAt: Date }> {
+    if (!this.isOwnerActive()) {
+      throw new Error('WhatsApp owner lock is not active');
+    }
+    const sock = this.sockets.get(row.doctorId);
+    if (!sock || !this.activeConnections.has(row.doctorId)) {
+      throw new Error('WhatsApp socket is not connected');
+    }
+
+    if (this.isWarmingUp(row.doctorId)) {
+      await new Promise((res) => setTimeout(res, 4000));
+    }
+
+    const cleanPhone = this.normalizePhone(row.recipientPhone);
+    const jid = row.recipientJid || `${cleanPhone}@s.whatsapp.net`;
+    const payload = row.payload;
+
+    let sent: any;
+    if (payload.kind === 'document' || payload.kind === 'image') {
+      const ephemeralBuffer = this.ephemeralMediaBuffers.get(row.id);
+      if (!ephemeralBuffer) {
+        // Original secure source/buffer is unavailable (e.g. post-restart retry): NEVER send incomplete caption-only message!
+        throw new MediaSourceUnavailableError(
+          `Original ${payload.kind} source unavailable for outbox ${row.id}; requires human intervention.`
+        );
+      }
+      if (payload.kind === 'document') {
+        sent = await sock.sendMessage(jid, {
+          document: ephemeralBuffer,
+          mimetype: payload.mimetype || 'application/pdf',
+          fileName: payload.fileName || 'document.pdf',
+          caption: payload.caption,
+        });
+      } else {
+        sent = await sock.sendMessage(jid, {
+          image: ephemeralBuffer,
+          caption: payload.caption,
+        });
+      }
+    } else {
+      sent = await sock.sendMessage(
+        jid,
+        payload.linkPreview === null
+          ? ({ text: payload.text || '', linkPreview: null } as any)
+          : { text: payload.text || '' }
+      );
+    }
+
+    let sentAt = new Date();
+    if (sent && sent.messageTimestamp) {
+      const ts = Number(sent.messageTimestamp);
+      if (ts > 0) sentAt = new Date(ts * 1000);
+    }
+    const waMessageId = typeof sent?.key?.id === 'string' ? sent.key.id : null;
+    this.lastMessageSentAt.set(row.doctorId, Date.now());
+    return { waMessageId, sentAt };
+  }
+
+  /**
+   * Centralized outbound send gateway (H5):
+   * - When WA_OUTBOX_ENABLED=true: persists text & lightweight metadata to WhatsAppOutbox first (idempotent,
+   *   ZERO Base64 media bytes in PostgreSQL), then dispatches via the single-owner lease + DELIVERY_UNCERTAIN pipeline.
+   * - When WA_OUTBOX_ENABLED=false (default before DB migration): preserves existing P0 direct send.
+   */
+  private async sendViaOutboxOrDirect(params: {
+    sock?: ReturnType<typeof makeWASocket> | null;
+    doctorId: string;
+    recipientPhone: string;
+    recipientJid?: string;
+    source: string;
+    correlationId?: string | null;
+    conversationId?: string | null;
+    chatMessageId?: string | null;
+    senderName?: string;
+    payload: OutboxPayload;
+    ephemeralBuffer?: Buffer;
+  }): Promise<{ waMessageId: string | null; sentAt: Date; queuedOnly: boolean }> {
+    const cleanPhone = this.normalizePhone(params.recipientPhone) || params.recipientPhone.replace(/\D/g, '');
+    const targetJid = params.recipientJid || `${cleanPhone}@s.whatsapp.net`;
+
+    if (isOutboxEnabled()) {
+      const idempotencyKey = buildOutboxIdempotencyKey({
+        doctorId: params.doctorId,
+        source: params.source,
+        recipientPhone: cleanPhone || targetJid,
+        correlationId: params.correlationId,
+        contentHashSource: params.payload.text || params.payload.caption || params.payload.fileName || '',
+      });
+      const { row, duplicate } = await this.outboxDispatcher.enqueue({
+        doctorId: params.doctorId,
+        recipientPhone: cleanPhone || targetJid,
+        recipientJid: targetJid,
+        idempotencyKey,
+        payload: params.payload,
+        conversationId: params.conversationId ?? null,
+        chatMessageId: params.chatMessageId ?? null,
+        senderName: params.senderName ?? null,
+      });
+      if (!duplicate) {
+        if (params.ephemeralBuffer) {
+          this.ephemeralMediaBuffers.set(row.id, params.ephemeralBuffer);
+        }
+        try {
+          const outcome = await this.outboxDispatcher.processSingleRow(row);
+          if (outcome === 'SENT') {
+            const updated = await prisma.whatsAppOutbox.findUnique({ where: { id: row.id } }).catch(() => null);
+            return {
+              waMessageId: updated?.waMessageId ?? null,
+              sentAt: updated?.sentAt ?? new Date(),
+              queuedOnly: false,
+            };
+          }
+        } finally {
+          this.ephemeralMediaBuffers.delete(row.id);
+        }
+      }
+      return { waMessageId: row.waMessageId ?? null, sentAt: row.sentAt ?? new Date(), queuedOnly: true };
+    }
+
+    // Legacy P0 direct path (active only when WA_OUTBOX_ENABLED !== 'true' before migration)
+    const sock = params.sock ?? this.sockets.get(params.doctorId);
+    if (!sock) {
+      throw new Error('WhatsApp socket is not connected');
+    }
+    let sent: any;
+    if (params.payload.kind === 'document' && params.ephemeralBuffer) {
+      sent = await sock.sendMessage(targetJid, {
+        document: params.ephemeralBuffer,
+        mimetype: params.payload.mimetype || 'application/pdf',
+        fileName: params.payload.fileName || 'document.pdf',
+        caption: params.payload.caption,
+      });
+    } else if (params.payload.kind === 'image' && params.ephemeralBuffer) {
+      sent = await sock.sendMessage(targetJid, {
+        image: params.ephemeralBuffer,
+        caption: params.payload.caption,
+      });
+    } else {
+      sent = await sock.sendMessage(
+        targetJid,
+        params.payload.linkPreview === null
+          ? ({ text: params.payload.text || '', linkPreview: null } as any)
+          : { text: params.payload.text || '' }
+      );
+    }
+    let sentAt = new Date();
+    if (sent && sent.messageTimestamp) {
+      const ts = Number(sent.messageTimestamp);
+      if (ts > 0) sentAt = new Date(ts * 1000);
+    }
+    return {
+      waMessageId: typeof sent?.key?.id === 'string' ? sent.key.id : null,
+      sentAt,
+      queuedOnly: false,
+    };
+  }
+
+  isLocalMockMode(): boolean {
+    return process.env.WA_LOCAL_MOCK_MODE === 'true' && process.env.NODE_ENV !== 'production';
   }
 
   isOwnerActive(): boolean {
+    if (this.isLocalMockMode()) return !this.isShuttingDown && this.mockOwnerActive;
     return !this.isShuttingDown && this.ownerLock.isOwner();
+  }
+
+  /**
+   * Safe local-only mock boot (Phase B1). Opens ZERO real Baileys sockets,
+   * never reads/writes auth_info/, and never connects to any real WhatsApp account.
+   */
+  async startLocalMockMode(): Promise<boolean> {
+    if (!this.isLocalMockMode()) return false;
+    this.mockOwnerActive = true;
+    waLogInfo('LOCAL_MOCK_MODE_STARTED', { realSocketsOpened: 0, authInfoTouched: false });
+    return true;
+  }
+
+  setMockConnectionState(doctorId: string, state: ClinicConnectionHealthState): void {
+    if (!this.isLocalMockMode()) {
+      throw new Error('Mock mode is disabled outside local development');
+    }
+    this.clinicHealthState.set(doctorId, state);
+    if (state === 'CONNECTED_HEALTHY') {
+      this.activeConnections.add(doctorId);
+      this.reconnectAttempts.delete(doctorId);
+    } else {
+      this.activeConnections.delete(doctorId);
+    }
+    waLogInfo('LOCAL_MOCK_STATE_UPDATED', { doctorId, state });
+  }
+
+  simulateMockDisconnect(doctorId: string, statusCode: number, attemptNumber = 1) {
+    if (!this.isLocalMockMode()) {
+      throw new Error('Mock mode is disabled outside local development');
+    }
+    const decision = classifyDisconnect({
+      statusCode,
+      isRegistered: true,
+      attemptNumber,
+      consecutive515Count: statusCode === 515 ? Math.max(0, attemptNumber - 1) : 0,
+    });
+    this.setMockConnectionState(doctorId, decision.nextState);
+    waLogInfo('LOCAL_MOCK_DISCONNECT_SIMULATED', {
+      doctorId,
+      statusCode,
+      action: decision.action,
+      nextState: decision.nextState,
+      preserveCreds: decision.preserveCreds,
+    });
+    return decision;
+  }
+
+  clearLockedHumanTakeover(doctorId: string, rawPhone: string): void {
+    const key = this.getTenantPhoneKey(doctorId, rawPhone);
+    this.lockedHumanTakeoverUntil.delete(key);
+    this.humanTakeoverUntil.delete(key);
   }
 
   /**
@@ -400,6 +687,9 @@ class WhatsAppManager {
    * before opening any Baileys sockets or starting the watchdog.
    */
   async startOwnerProcess(): Promise<boolean> {
+    if (this.isLocalMockMode()) {
+      return this.startLocalMockMode();
+    }
     if (this.isShuttingDown) return false;
     return this.ownerLock.acquireGlobalOwnerLock();
   }
@@ -445,6 +735,7 @@ class WhatsAppManager {
    */
   async fenceAllSockets(reason: string): Promise<void> {
     waLogWarn('FENCING_ALL_SOCKETS', { reason, activeSockets: this.sockets.size });
+    this.outboxDispatcher.stop();
     this.stopWatchdogTimers();
     for (const [doctorId, timer] of this.reconnectTimers.entries()) {
       clearTimeout(timer);
@@ -708,14 +999,18 @@ class WhatsAppManager {
 
       const cleanText = this.sanitizeWhatsAppMarkdown(text);
       const patientJid = `${normalizedPhone}@s.whatsapp.net`;
-      const sent = await sock.sendMessage(patientJid, { text: cleanText });
+      const dispatchRes = await this.sendViaOutboxOrDirect({
+        sock,
+        doctorId,
+        recipientPhone: normalizedPhone,
+        recipientJid: patientJid,
+        source: 'outbound_patient',
+        senderName: 'AI Assistant',
+        payload: { kind: 'text', text: cleanText },
+      });
       waLogInfo('OUTBOUND_MESSAGE_SENT', { doctorId, phoneHash: redactPhoneHash(normalizedPhone) });
 
-      let sentDate = new Date();
-      if (sent && (sent as any).messageTimestamp) {
-        const ts = Number((sent as any).messageTimestamp);
-        if (ts > 0) sentDate = new Date(ts * 1000);
-      }
+      const sentDate = dispatchRes.sentAt;
 
       // Ensure Conversation exists and is tracked in CRM inbox (deduplicate by 10-digit suffix)
       const last10 = normalizedPhone.slice(-10);
@@ -763,6 +1058,9 @@ class WhatsAppManager {
           content: cleanText,
           senderName: "AI Assistant",
           createdAt: sentDate,
+          ...(isOutboxEnabled() && dispatchRes.waMessageId
+            ? { waMessageId: dispatchRes.waMessageId, deliveryStatus: dispatchRes.queuedOnly ? 'PENDING' : 'SENT' }
+            : {}),
         }
       });
 
@@ -776,11 +1074,36 @@ class WhatsAppManager {
   }
 
   // Connects or reconnects a doctor's WhatsApp session
-  async connect(doctorId: string, options: { force?: boolean } = {}) {
+  async connect(doctorId: string, options: { force?: boolean; operatorResume?: boolean } = {}) {
+    // -1. Hard safety block in Local Mock Mode: NEVER open real Baileys sockets or touch auth_info/
+    if (this.isLocalMockMode()) {
+      this.setMockConnectionState(doctorId, 'CONNECTED_HEALTHY');
+      return;
+    }
+
     // 0. Fail-closed single-owner guard: NEVER open sockets if shutting down or advisory lock is not held
     if (this.isShuttingDown || !this.ownerLock.isOwner()) {
       waLogWarn('CONNECT_REJECTED_NO_OWNER_LOCK', { doctorId, shuttingDown: this.isShuttingDown });
       return;
+    }
+
+    // H1: Check persisted pause marker BEFORE opening any socket (survives PM2 restarts!)
+    const sessionDir = getDoctorSessionDir(doctorId);
+    const existingPauseMarker = readPauseMarker(sessionDir);
+    if (existingPauseMarker) {
+      if (options.operatorResume) {
+        clearPauseMarker(sessionDir);
+        waLogInfo('OPERATOR_CLEARED_PAUSE_MARKER', { doctorId, previousState: existingPauseMarker.state });
+      } else {
+        this.clinicHealthState.set(doctorId, existingPauseMarker.state);
+        waLogWarn('CONNECT_BLOCKED_PERSISTED_PAUSE_MARKER', {
+          doctorId,
+          state: existingPauseMarker.state,
+          statusCode: existingPauseMarker.statusCode,
+          reason: existingPauseMarker.reason,
+        });
+        return;
+      }
     }
 
     // 1. Guard against in-flight connection attempts
@@ -811,6 +1134,7 @@ class WhatsAppManager {
       return;
     }
 
+    let keepClinicLock = false;
     this.cancelReconnectTimer(doctorId);
     this.lastConnectAttempt.set(doctorId, now);
     this.connectingDoctors.add(doctorId);
@@ -823,33 +1147,24 @@ class WhatsAppManager {
       // Clean up any pre-existing dangling socket safely (ALL listeners removed, sock.end() called)
       this.teardownSocket(doctorId);
 
-      const sessionDir = getDoctorSessionDir(doctorId);
-      const credsPath = path.join(sessionDir, 'creds.json');
-
-      // NEVER auto-delete sessionDir on missing/corrupt creds.json when files exist — quarantine instead!
-      if (fs.existsSync(sessionDir)) {
-        if (!fs.existsSync(credsPath)) {
-          const existingFiles = fs.readdirSync(sessionDir);
-          if (existingFiles.length > 0) {
-            this.quarantineSessionDir(doctorId, 'missing_creds_json');
-            this.connectingDoctors.delete(doctorId);
-            this.clinicHealthState.set(doctorId, 'AUTHENTICATION_REQUIRED');
-            return;
-          }
-        } else {
-          try {
-            JSON.parse(fs.readFileSync(credsPath, 'utf8'));
-          } catch {
-            this.quarantineSessionDir(doctorId, 'corrupted_creds_json');
-            this.connectingDoctors.delete(doctorId);
-            this.clinicHealthState.set(doctorId, 'AUTHENTICATION_REQUIRED');
-            this.notifyDoctorDisconnected(
-              doctorId,
-              'WhatsApp session credentials were unreadable and have been quarantined. Please re-link via QR in Settings.'
-            );
-            return;
-          }
-        }
+      // H3: Crash-safe credential integrity check & atomic backup recovery (NEVER overwrites healthy creds.json)
+      const credsCheck = ensureHealthyCredsOrRecover(sessionDir);
+      if (credsCheck.status === 'RECOVERED_FROM_BACKUP') {
+        waLogWarn('CREDS_RECOVERED_FROM_ATOMIC_BACKUP', { doctorId });
+      } else if (credsCheck.status === 'CORRUPT_OR_MISSING') {
+        this.quarantineSessionDir(doctorId, credsCheck.reason);
+        this.connectingDoctors.delete(doctorId);
+        this.clinicHealthState.set(doctorId, 'AUTHENTICATION_REQUIRED');
+        writePauseMarker(sessionDir, {
+          state: 'AUTHENTICATION_REQUIRED',
+          statusCode: null,
+          reason: credsCheck.reason,
+        });
+        this.notifyDoctorDisconnected(
+          doctorId,
+          'WhatsApp session credentials were unreadable and have been quarantined. Please re-link via QR in Settings.'
+        );
+        return;
       }
 
       let authState;
@@ -860,6 +1175,11 @@ class WhatsAppManager {
         this.quarantineSessionDir(doctorId, 'useMultiFileAuthState_error');
         this.connectingDoctors.delete(doctorId);
         this.clinicHealthState.set(doctorId, 'AUTHENTICATION_REQUIRED');
+        writePauseMarker(sessionDir, {
+          state: 'AUTHENTICATION_REQUIRED',
+          statusCode: null,
+          reason: 'useMultiFileAuthState_error',
+        });
         this.notifyDoctorDisconnected(
           doctorId,
           'WhatsApp session state could not be loaded and was quarantined for safety. Please re-link via QR in Settings.'
@@ -868,17 +1188,14 @@ class WhatsAppManager {
       }
       const { state, saveCreds } = authState;
 
-      // Serialize saveCreds per clinic + verify atomic creds.json durability
+      // H3: Serialize saveCreds per clinic + atomically update verified creds.json.bak
       const safeSaveCreds = () => {
         const prev = this.saveCredsQueues.get(doctorId) || Promise.resolve();
         const next = prev
           .catch(() => {})
           .then(async () => {
             await saveCreds();
-            if (fs.existsSync(credsPath)) {
-              const raw = fs.readFileSync(credsPath, 'utf8');
-              atomicWriteFileSync(credsPath, raw);
-            }
+            backupCredsAtomically(sessionDir);
           })
           .catch((e) => {
             waLogError('SAVE_CREDS_ERROR', { doctorId, err: redactErrorForLog(e) });
@@ -923,6 +1240,7 @@ class WhatsAppManager {
       });
 
       this.sockets.set(doctorId, sock);
+      keepClinicLock = true;
 
       sock.ev.on('creds.update', async () => {
         if (this.socketGeneration.get(doctorId) !== myGen || this.sockets.get(doctorId) !== sock) {
@@ -992,6 +1310,7 @@ class WhatsAppManager {
             this.qrCodes.delete(doctorId);
             this.reconnectAttempts.delete(doctorId);
             this.consecutive515Count.delete(doctorId);
+            void this.ownerLock.releaseClinicLock(doctorId);
             return;
           }
 
@@ -1009,9 +1328,15 @@ class WhatsAppManager {
           }
 
           if (decision.action === 'TERMINAL_FORBIDDEN_INVESTIGATE' || decision.action === 'TERMINAL_MULTIDEVICE_MISMATCH') {
-            // Preserve creds on disk (do NOT auto-delete) and halt auto-retry
+            // H1: Preserve creds on disk, persist pause marker across restarts, release clinic lock, halt auto-retry
             this.reconnectAttempts.delete(doctorId);
             this.consecutive515Count.delete(doctorId);
+            writePauseMarker(sessionDir, {
+              state: 'AUTHENTICATION_REQUIRED',
+              statusCode: statusCode ?? null,
+              reason: decision.diagnosticLabel,
+            });
+            void this.ownerLock.releaseClinicLock(doctorId);
             logSystemError(new Error(`WhatsApp terminal disconnect (${decision.diagnosticLabel}) for doctor ${doctorId}`), {
               path: 'whatsapp-manager:connection',
               method: 'WA_TERMINAL_AUTH_FAILURE',
@@ -1026,6 +1351,12 @@ class WhatsAppManager {
           if (decision.action === 'PAUSE_CONFLICT_440') {
             this.reconnectAttempts.delete(doctorId);
             this.consecutive515Count.delete(doctorId);
+            writePauseMarker(sessionDir, {
+              state: 'PAUSED_CONFLICT',
+              statusCode: 440,
+              reason: decision.diagnosticLabel,
+            });
+            void this.ownerLock.releaseClinicLock(doctorId);
             logSystemError(new Error(`WhatsApp 440 socket conflict for doctor ${doctorId}`), {
               path: 'whatsapp-manager:connection',
               method: 'WA_SOCKET_CONFLICT_440',
@@ -1039,7 +1370,7 @@ class WhatsAppManager {
             const conflictTimer = setTimeout(() => {
               this.reconnectTimers.delete(doctorId);
               if (!this.isShuttingDown && this.ownerLock.isOwner() && this.clinicHealthState.get(doctorId) === 'PAUSED_CONFLICT') {
-                this.connect(doctorId, { force: true }).catch((e) => {
+                this.connect(doctorId, { force: true, operatorResume: true }).catch((e) => {
                   waLogError('CONFLICT_RECHECK_FAILED', { doctorId, err: redactErrorForLog(e) });
                 });
               }
@@ -1054,7 +1385,14 @@ class WhatsAppManager {
             this.consecutive515Count.delete(doctorId);
             if (decision.nextState === 'RETRY_EXHAUSTED') {
               this.retryExhaustedAt.set(doctorId, Date.now());
+            } else if (decision.nextState === 'DEGRADED') {
+              writePauseMarker(sessionDir, {
+                state: 'DEGRADED',
+                statusCode: statusCode ?? null,
+                reason: decision.diagnosticLabel,
+              });
             }
+            void this.ownerLock.releaseClinicLock(doctorId);
             if (decision.urgentOpsAlert) {
               logSystemError(new Error(`WhatsApp retries exhausted (${decision.diagnosticLabel}) for doctor ${doctorId}`), {
                 path: 'whatsapp-manager:connection',
@@ -1103,7 +1441,9 @@ class WhatsAppManager {
           this.reconnectTimers.set(doctorId, timer);
         } else if (connection === 'open') {
           waLogInfo('CONNECTION_OPEN_VERIFIED', { doctorId, gen: myGen });
+          clearPauseMarker(sessionDir);
           this.sockets.set(doctorId, sock);
+      keepClinicLock = true;
           this.qrCodes.delete(doctorId);
           this.connectingDoctors.delete(doctorId);
           this.activeConnections.add(doctorId);
@@ -1125,17 +1465,61 @@ class WhatsAppManager {
         }
       });
 
+      sock.ev.on('messages.update', async (updates) => {
+        if (this.socketGeneration.get(doctorId) !== myGen || this.sockets.get(doctorId) !== sock) {
+          return;
+        }
+        if (!isOutboxEnabled()) return;
+        for (const u of updates) {
+          const waMessageId = u.key?.id;
+          const status = u.update?.status;
+          if (!waMessageId || typeof status !== 'number') continue;
+          try {
+            await this.outboxDispatcher.reconcileDeliveryAck({
+              doctorId,
+              waMessageId,
+              baileysStatus: status,
+            });
+          } catch (ackErr) {
+            waLogWarn('MESSAGES_UPDATE_ACK_ERROR', { doctorId, waMessageId, err: redactErrorForLog(ackErr) });
+          }
+        }
+      });
+
       sock.ev.on('messages.upsert', async (m) => {
         if (this.socketGeneration.get(doctorId) !== myGen || this.sockets.get(doctorId) !== sock) {
           return;
         }
         waLogInfo('MESSAGES_UPSERT_RECEIVED', { doctorId, type: m.type, count: m.messages.length, gen: myGen });
 
-        // Ignore non-notify upserts in P0 (P1 introduces safe bounded append sync)
-        if (m.type !== 'notify') return;
+        if (m.type === 'notify') {
+          for (const msg of m.messages) {
+            await this.processSingleIncomingMessage(sock, doctorId, msg, myGen, { upsertType: 'notify' });
+          }
+          return;
+        }
 
-        for (const msg of m.messages) {
-          await this.processSingleIncomingMessage(sock, doctorId, msg, myGen);
+        if (m.type === 'append' && isAppendSyncEnabled()) {
+          for (const msg of m.messages) {
+            const rawTs = msg.messageTimestamp ? Number(msg.messageTimestamp) : null;
+            const decision = evaluateAppendMessage({
+              fromMe: msg.key?.fromMe,
+              remoteJid: msg.key?.remoteJid,
+              participant: msg.key?.participant,
+              messageTimestampSec: rawTs,
+            });
+            if (decision === 'PERSIST_AND_ALLOW_AI') {
+              await this.processSingleIncomingMessage(sock, doctorId, msg, myGen, {
+                upsertType: 'append',
+                suppressAiForHumanFollowup: false,
+              });
+            } else if (decision === 'PERSIST_HUMAN_FOLLOWUP') {
+              await this.processSingleIncomingMessage(sock, doctorId, msg, myGen, {
+                upsertType: 'append',
+                suppressAiForHumanFollowup: true,
+              });
+            }
+          }
         }
       });
     } catch (err: any) {
@@ -1146,6 +1530,11 @@ class WhatsAppManager {
         method: 'WA_CONNECTION_ERROR',
         metadata: { doctorId, error: redactErrorForLog(err) }
       });
+    } finally {
+      // H2: Always release per-clinic advisory lock on early exit / failure so locks never leak
+      if (!keepClinicLock) {
+        await this.ownerLock.releaseClinicLock(doctorId);
+      }
     }
   }
 
@@ -1157,7 +1546,8 @@ class WhatsAppManager {
     sock: ReturnType<typeof makeWASocket>,
     doctorId: string,
     msg: any,
-    myGen: number
+    myGen: number,
+    upsertOptions: { upsertType?: 'notify' | 'append'; suppressAiForHumanFollowup?: boolean } = {}
   ): Promise<void> {
     if (this.socketGeneration.get(doctorId) !== myGen || this.sockets.get(doctorId) !== sock) {
       return;
@@ -1208,22 +1598,19 @@ class WhatsAppManager {
           messageDate = new Date();
         }
 
-        // Diagnostic Document or Image Media Ingestion (Multimodal OCR & Receptionist Triage)
+        // Incoming patient-shared document or image:
+        // PRODUCT POLICY: Gyrex is NOT a medical media archive. Never download, retain, or OCR patient
+        // media bytes/URLs — store only minimal conversation metadata and never claim AI inspected the file.
         const docMsg = msg.message.documentMessage || msg.message.documentWithCaptionMessage?.message?.documentMessage;
         const imgMsg = msg.message.imageMessage;
-        let mediaAttachment: MediaAttachment | undefined = undefined;
+        const mediaAttachment: MediaAttachment | undefined = undefined;
 
         if (docMsg || imgMsg) {
           const isDoc = Boolean(docMsg);
           const rawCaption = isDoc ? docMsg?.caption : imgMsg?.caption;
-          const fileName = docMsg?.fileName || (isDoc ? "medical_report.pdf" : "medical_image.jpg");
-          const mime = (isDoc ? docMsg?.mimetype : imgMsg?.mimetype) || (isDoc ? "application/pdf" : "image/jpeg");
-          const cleanMime = mime.split(";")[0].trim();
-
-          // Set textMessage with attachment marker so both CRM display and AI agent recognize the file
           const attachmentMarker = isDoc
-            ? `[Patient shared diagnostic document: ${fileName}]`
-            : `[Patient shared a medical image/photo]`;
+            ? `[Patient shared a document — not downloaded or archived; please review directly in WhatsApp]`
+            : `[Patient shared an image — not downloaded or archived; please review directly in WhatsApp]`;
 
           if (rawCaption && rawCaption.trim()) {
             textMessage = `${rawCaption.trim()}\n${attachmentMarker}`;
@@ -1231,22 +1618,12 @@ class WhatsAppManager {
             textMessage = attachmentMarker;
           }
 
-          // Ingest media buffer (up to 15MB) for Multimodal OCR
-          try {
-            const { downloadMediaMessage } = await import("@whiskeysockets/baileys");
-            const mediaBuffer = await downloadMediaMessage(msg, "buffer", {});
-            if (mediaBuffer && mediaBuffer.length > 0 && mediaBuffer.length <= 15 * 1024 * 1024) {
-              mediaAttachment = {
-                mimeType: cleanMime,
-                base64Data: mediaBuffer.toString("base64"),
-                fileName,
-                type: isDoc ? "DOCUMENT" : "IMAGE"
-              };
-              console.log(`[WhatsAppManager] 📎 Ingested media attachment (${mediaAttachment.type}): ${fileName} (${mediaBuffer.length} bytes, ${cleanMime})`);
-            }
-          } catch (mediaErr) {
-            waLogWarn('MEDIA_DOWNLOAD_FAILED', { doctorId, phoneHash: redactPhoneHash(remoteJid), err: redactErrorForLog(mediaErr) });
-          }
+          waLogInfo('INCOMING_MEDIA_METADATA_ONLY', {
+            doctorId,
+            msgId: msgId ?? null,
+            mediaType: isDoc ? 'document' : 'image',
+            downloaded: false,
+          });
         }
 
         // Voice Note Transcription (Audio Message Fallback via OpenAI Whisper)
@@ -1569,7 +1946,7 @@ class WhatsAppManager {
                 
                 try {
                   const optOutReply = "You have successfully opted out of automated messages from our clinic. You will no longer receive automated surveys or reminders.";
-                  await sock.sendMessage(remoteJid, { text: optOutReply });
+                  await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'opt_out_reply', correlationId: msgId, payload: { kind: 'text', text: optOutReply } });
                 } catch (e: any) {
                   waLogWarn('OPT_OUT_CONFIRMATION_FAILED', { doctorId, phoneHash: redactPhoneHash(patientPhone), err: redactErrorForLog(e) });
                 }
@@ -1640,22 +2017,45 @@ class WhatsAppManager {
               });
             }
 
-            // Determine message type for CRM display
-            const chatMessageType = mediaAttachment
-              ? (mediaAttachment.type === "DOCUMENT" ? "document" : "image")
-              : (msg.message.audioMessage ? "audio" : "text");
+            // Determine message type for CRM display (metadata only — no media bytes downloaded)
+            const chatMessageType = docMsg
+              ? "document"
+              : (imgMsg ? "image" : (msg.message.audioMessage ? "audio" : "text"));
 
-            // Create ChatMessage with exact WhatsApp message timestamp
-            await prisma.chatMessage.create({
-              data: {
-                conversationId: conversation.id,
-                direction: "INCOMING",
-                messageType: chatMessageType,
-                content: textMessage,
-                senderName: patientName,
-                createdAt: messageDate,
-              }
+            // H5: Durable inbound deduplication via ChatMessage.waMessageId BEFORE AI execution
+            const persistedInbound = await persistInboundWithDeduplication({
+              doctorId,
+              conversationId: conversation.id,
+              waMessageId: msgId,
+              content: textMessage,
+              messageType: chatMessageType,
+              senderName: patientName,
+              createdAt: messageDate,
+              useDurableWaMessageId: isOutboxEnabled() || isAppendSyncEnabled(),
             });
+            if (persistedInbound.isDuplicate) {
+              return;
+            }
+
+            // H5: Older `append` messages (15m–6h) are persisted in inbox & flagged for human follow-up (NO delayed AI reply)
+            if (upsertOptions.suppressAiForHumanFollowup) {
+              await prisma.conversation.update({
+                where: { id: conversation.id },
+                data: { unreadCount: { increment: 1 } },
+              }).catch(() => {});
+              await prisma.chatMessage.create({
+                data: {
+                  conversationId: conversation.id,
+                  direction: "INTERNAL_NOTE",
+                  messageType: "text",
+                  content: "⏳ Missed While Offline — Recovered via reconnect sync. Needs staff follow-up (automated AI reply suppressed).",
+                  senderName: "System",
+                  createdAt: new Date(),
+                },
+              }).catch(() => {});
+              waLogInfo('APPEND_MESSAGE_ROUTED_TO_HUMAN_FOLLOWUP', { doctorId, conversationId: conversation.id });
+              return;
+            }
 
             // 🛡️ 1. STAFF MEDIA & REPORT UPLOAD SILENCE FILTER
             // When recognized clinic staff or doctor uploads or shares a report, document, or media file,
@@ -1816,7 +2216,7 @@ class WhatsAppManager {
                   conversationId: conversation.id,
                 });
                 const safeReply = this.sanitizeWhatsAppMarkdown(triage.responseMessage);
-                await sock.sendMessage(remoteJid, { text: safeReply });
+                await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'clinical_triage', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: safeReply } });
                 const triageOutTime = new Date();
                 await prisma.chatMessage.create({
                   data: {
@@ -1885,7 +2285,7 @@ class WhatsAppManager {
               if (isYes) {
                 // POSITIVE SURVEY RESPONSE: Warm acknowledgment; schedule delayed invitation
                 const replyText = `Thank you so much for your positive feedback! We are delighted to hear that you had a good experience at ${clinicName}. Wishing you the very best of health!`;
-                await sock.sendMessage(remoteJid, { text: replyText });
+                await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'survey_or_confirm', correlationId: msgId, conversationId: conversation.id, senderName: 'Clinic', payload: { kind: 'text', text: replyText } });
                 const outTime = new Date();
                 await prisma.chatMessage.create({
                   data: { conversationId: conversation.id, direction: "OUTGOING", messageType: "text", content: replyText, senderName: "Clinic", createdAt: outTime }
@@ -1933,7 +2333,7 @@ class WhatsAppManager {
                 // NEGATIVE SURVEY RESPONSE: Sincere apology + internal service recovery workflow
                 // CRITICAL: Does NOT suppress the 24h delayed Google review invitation.
                 const replyText = `We are so sorry to hear that we didn't meet your expectations. We take patient feedback very seriously.\n\nCould you please share a bit more about what went wrong? Our management team will review your feedback immediately so we can make things right.`;
-                await sock.sendMessage(remoteJid, { text: replyText });
+                await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'survey_or_confirm', correlationId: msgId, conversationId: conversation.id, senderName: 'Clinic', payload: { kind: 'text', text: replyText } });
                 const outTimeNo = new Date();
                 await prisma.chatMessage.create({
                   data: { conversationId: conversation.id, direction: "OUTGOING", messageType: "text", content: replyText, senderName: "Clinic", createdAt: outTimeNo }
@@ -1986,7 +2386,7 @@ class WhatsAppManager {
                 // ARBITRARY / FREE-TEXT / NEUTRAL SURVEY RESPONSE:
                 // Per policy: Do NOT classify as POSITIVE_RESPONSE. Acknowledge and schedule review invitation.
                 const replyText = `Thank you for sharing your feedback with our clinic team. We truly appreciate you taking the time to help us improve.`;
-                await sock.sendMessage(remoteJid, { text: replyText });
+                await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'survey_or_confirm', correlationId: msgId, conversationId: conversation.id, senderName: 'Clinic', payload: { kind: 'text', text: replyText } });
                 const outTimeOther = new Date();
                 await prisma.chatMessage.create({
                   data: { conversationId: conversation.id, direction: "OUTGOING", messageType: "text", content: replyText, senderName: "Clinic", createdAt: outTimeOther }
@@ -2052,7 +2452,7 @@ class WhatsAppManager {
                 });
 
                 const replyText = `Wonderful! Your appointment is fully confirmed. We're looking forward to seeing you soon. Drive safely! 🚗`;
-                await sock.sendMessage(remoteJid, { text: replyText });
+                await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'survey_or_confirm', correlationId: msgId, conversationId: conversation.id, senderName: 'Clinic', payload: { kind: 'text', text: replyText } });
                 
                 const outTimeConf = new Date();
                 await prisma.chatMessage.create({
@@ -2265,7 +2665,7 @@ class WhatsAppManager {
                     waLogWarn('AI_CIRCUIT_BREAKER_TRIPPED', { doctorId, phoneHash: redactPhoneHash(patientPhone), consecutiveUnansweredAiCount });
                     if (consecutiveUnansweredAiCount === 6) {
                       const safetyHandoff = `Thank you! I have shared your inquiry with our clinic front desk team. A staff member will respond to you shortly. 🙏`;
-                      await sock.sendMessage(remoteJid, { text: safetyHandoff });
+                      await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'circuit_breaker_handoff', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: safetyHandoff } });
                       const outHandoffTime = new Date();
                       await prisma.chatMessage.create({
                         data: {
@@ -2304,7 +2704,7 @@ class WhatsAppManager {
 
               // Check if doctor is responding to a pending booking intent (disambiguation)
               if (isStaff) {
-                const pendingIntent = this.pendingIntents.get(this.getTenantPhoneKey(doctorId, patientPhone));
+                const pendingIntent = this.getActivePendingIntent(doctorId, patientPhone);
                 if (pendingIntent) {
                   const replyText = textMessage.trim();
                   let handled = false;
@@ -2365,7 +2765,7 @@ class WhatsAppManager {
                         await this.sendOutboundPatientMessage(sock, doctorId, phoneDigits, ptMsg, newPatient.id, ptSal.fullNameWithSalutation);
 
                         const confirmMsg = `Done, Doctor! I have created a new patient profile for *${patientName}* and booked their appointment on ${dateLabel} at ${timeLabel}. A WhatsApp confirmation has been sent to them.`;
-                        await sock.sendMessage(remoteJid, { text: confirmMsg });
+                        await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'staff_confirm', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: confirmMsg } });
                         const outStaff1 = new Date();
                         await prisma.chatMessage.create({ data: { conversationId: conversation.id, direction: 'OUTGOING', messageType: 'text', content: confirmMsg, senderName: 'AI Assistant', createdAt: outStaff1 } });
                         await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessageAt: outStaff1 } });
@@ -2414,7 +2814,7 @@ class WhatsAppManager {
                             await this.sendOutboundPatientMessage(sock, doctorId, selectedPatient.phone, ptMsg, selectedPatient.id, ptSal.fullNameWithSalutation);
                           }
                          const confirmMsg = `Confirmed, Doctor! I have booked the appointment for *${selectedPatient.firstName} ${selectedPatient.lastName}* on ${dateLabel} at ${timeLabel} and sent them a WhatsApp confirmation.`;
-                         await sock.sendMessage(remoteJid, { text: confirmMsg });
+                         await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'staff_confirm', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: confirmMsg } });
                          const outStaff2 = new Date();
                          await prisma.chatMessage.create({ data: { conversationId: conversation.id, direction: 'OUTGOING', messageType: 'text', content: confirmMsg, senderName: 'AI Assistant', createdAt: outStaff2 } });
                          await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessageAt: outStaff2 } });
@@ -2468,7 +2868,7 @@ class WhatsAppManager {
                         const ptMsg = `Hi ${newPatient.firstName}, your appointment with ${docName} has been confirmed for *${dateLabel} at ${timeLabel}*. Please arrive a few minutes early. Looking forward to seeing you! 😊`;
                         await this.sendOutboundPatientMessage(sock, doctorId, phoneDigits4, ptMsg, newPatient.id, patientName);
                         const confirmMsg = `Done, Doctor! I have created a new profile for *${patientName}* (Phone: ${phoneDigits4}) and confirmed their appointment on ${dateLabel} at ${timeLabel}. A WhatsApp confirmation has been sent.`;
-                        await sock.sendMessage(remoteJid, { text: confirmMsg });
+                        await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'staff_confirm', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: confirmMsg } });
                         const outStaff3 = new Date();
                         await prisma.chatMessage.create({ data: { conversationId: conversation.id, direction: 'OUTGOING', messageType: 'text', content: confirmMsg, senderName: 'AI Assistant', createdAt: outStaff3 } });
                         await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessageAt: outStaff3 } });
@@ -2500,7 +2900,7 @@ class WhatsAppManager {
                           });
 
                           const apts = await prisma.appointment.findMany({
-                            where: { id: { in: impactedAptIds } },
+                            where: { id: { in: impactedAptIds }, doctorId },
                             include: { patient: true }
                           });
 
@@ -2511,11 +2911,11 @@ class WhatsAppManager {
                             if (apt.startTime) {
                               const newStart = new Date(apt.startTime.getTime() + delay * 60000);
                               const newEnd = apt.endTime ? new Date(apt.endTime.getTime() + delay * 60000) : new Date(newStart.getTime() + 30 * 60000);
-                              await prisma.appointment.update({
-                                where: { id: apt.id },
+                              const upd = await prisma.appointment.updateMany({
+                                where: { id: apt.id, doctorId },
                                 data: { startTime: newStart, endTime: newEnd }
                               });
-                              if (apt.patient?.phone) {
+                              if (upd.count > 0 && apt.patient?.phone && apt.patient.doctorId === doctorId) {
                                 const newTimeStr = newStart.toLocaleTimeString('en-IN', {
                                   timeZone: clinicTz,
                                   hour: 'numeric',
@@ -2530,7 +2930,7 @@ class WhatsAppManager {
                           }
 
                           const confirmMsg = `✅ Confirmed, Doctor! Your OPD schedule has been delayed by *${delay} minutes* in Gyrex, and WhatsApp delay notifications have been dispatched to *${count} booked patients*.`;
-                          await sock.sendMessage(remoteJid, { text: confirmMsg });
+                          await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'staff_confirm', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: confirmMsg } });
                           const outStaffDelay = new Date();
                           await prisma.chatMessage.create({ data: { conversationId: conversation.id, direction: 'OUTGOING', messageType: 'text', content: confirmMsg, senderName: 'AI Assistant', createdAt: outStaffDelay } });
                           await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessageAt: outStaffDelay } });
@@ -2546,18 +2946,18 @@ class WhatsAppManager {
                           });
 
                           const apts = await prisma.appointment.findMany({
-                            where: { id: { in: impactedAptIds } },
+                            where: { id: { in: impactedAptIds }, doctorId },
                             include: { patient: true }
                           });
 
                           let count = 0;
                           const docName = formatDoctorDisplayName(doctorInfo?.name);
                           for (const apt of apts) {
-                            await prisma.appointment.update({
-                              where: { id: apt.id },
+                            const upd = await prisma.appointment.updateMany({
+                              where: { id: apt.id, doctorId },
                               data: { status: "CANCELLED" }
                             });
-                            if (apt.patient?.phone) {
+                            if (upd.count > 0 && apt.patient?.phone && apt.patient.doctorId === doctorId) {
                               const msg = `⚠️ *Important Clinic Notice*\n\nDear ${apt.patient.firstName}, ${docName} had an unexpected hospital emergency and will not be available for OPD consultations today. We sincerely apologize for any inconvenience. Please reply here to reschedule for tomorrow or call the clinic.`;
                               await this.sendOutboundPatientMessage(sock, doctorId, apt.patient.phone, msg, apt.patient.id, `${apt.patient.firstName} ${apt.patient.lastName}`.trim());
                               count++;
@@ -2565,7 +2965,7 @@ class WhatsAppManager {
                           }
 
                           const confirmMsg = `✅ Confirmed, Doctor! Today's OPD is marked as *Emergency Cancelled* in Gyrex. Cancellation notices have been sent to *${count} booked patients*, and new WhatsApp bookings for today are paused.`;
-                          await sock.sendMessage(remoteJid, { text: confirmMsg });
+                          await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'staff_confirm', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: confirmMsg } });
                           const outStaffCancel = new Date();
                           await prisma.chatMessage.create({ data: { conversationId: conversation.id, direction: 'OUTGOING', messageType: 'text', content: confirmMsg, senderName: 'AI Assistant', createdAt: outStaffCancel } });
                           await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessageAt: outStaffCancel } });
@@ -2581,7 +2981,7 @@ class WhatsAppManager {
                           });
 
                           const confirmMsg = `✅ Confirmed, Doctor! New online WhatsApp bookings are now *PAUSED for today*. Your existing *${impactedAptIds.length} booked appointment(s)* remain safe and active.`;
-                          await sock.sendMessage(remoteJid, { text: confirmMsg });
+                          await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'staff_confirm', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: confirmMsg } });
                           const outStaffPause = new Date();
                           await prisma.chatMessage.create({ data: { conversationId: conversation.id, direction: 'OUTGOING', messageType: 'text', content: confirmMsg, senderName: 'AI Assistant', createdAt: outStaffPause } });
                           await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessageAt: outStaffPause } });
@@ -2594,7 +2994,7 @@ class WhatsAppManager {
                       this.pendingIntents.delete(this.getTenantPhoneKey(doctorId, patientPhone));
                       handled = true;
                       const abortMsg = `Understood, Doctor! I have cancelled this request. No changes were made to your Gyrex schedule or patient appointments.`;
-                      await sock.sendMessage(remoteJid, { text: abortMsg });
+                      await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'staff_abort', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: abortMsg } });
                       const outStaffAbort = new Date();
                       await prisma.chatMessage.create({ data: { conversationId: conversation.id, direction: 'OUTGOING', messageType: 'text', content: abortMsg, senderName: 'AI Assistant', createdAt: outStaffAbort } });
                       await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessageAt: outStaffAbort } });
@@ -2619,7 +3019,7 @@ class WhatsAppManager {
                     data: { opdStatus: "ACTIVE", opdDelayMinutes: 0, opdStatusNote: null, opdStatusUpdatedAt: new Date() }
                   });
                   const resumeMsg = `✅ Done, Doctor! Your OPD status is back to *Active Normal Schedule*. Online WhatsApp bookings are operating as usual.`;
-                  await sock.sendMessage(remoteJid, { text: resumeMsg });
+                  await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'staff_resume', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: resumeMsg } });
                   const outStaffResume = new Date();
                   await prisma.chatMessage.create({ data: { conversationId: conversation.id, direction: 'OUTGOING', messageType: 'text', content: resumeMsg, senderName: 'AI Assistant', createdAt: outStaffResume } });
                   await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessageAt: outStaffResume } });
@@ -2662,7 +3062,7 @@ class WhatsAppManager {
                       return `  ${i + 1}. *${a.patient.firstName} ${a.patient.lastName}* (${orig} ➔ ${newT})`;
                     });
 
-                    this.pendingIntents.set(this.getTenantPhoneKey(doctorId, patientPhone), {
+                    this.setActivePendingIntent(doctorId, patientPhone, {
                       type: 'AWAITING_SCHEDULE_CONFIRMATION',
                       action: 'DELAY',
                       delayMinutes: mins,
@@ -2670,33 +3070,33 @@ class WhatsAppManager {
                     });
 
                     const msg = `Doctor, I detected an OPD Schedule Delay request:\n\n⏱️ *Delay*: *${mins} Minutes* for Today's OPD.\n👥 *Impacted Booked Patients* (${todayApts.length}):\n${summaryLines.length > 0 ? summaryLines.join('\n') : '  (No appointments booked yet)'}\n\nShould I shift their appointment times in Gyrex and send polite WhatsApp delay notices to them?\n\n👉 Reply *1* or *CONFIRM* to apply & notify patients.\n👉 Reply *2* or *NO* to cancel.`;
-                    await sock.sendMessage(remoteJid, { text: msg });
+                    await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'staff_opd_reply', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: msg } });
                     const outStaffDelayAlert = new Date();
                     await prisma.chatMessage.create({ data: { conversationId: conversation.id, direction: 'OUTGOING', messageType: 'text', content: msg, senderName: 'AI Assistant', createdAt: outStaffDelayAlert } });
                     await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessageAt: outStaffDelayAlert } });
                     return;
                   } else if (isCancelToday) {
-                    this.pendingIntents.set(this.getTenantPhoneKey(doctorId, patientPhone), {
+                    this.setActivePendingIntent(doctorId, patientPhone, {
                       type: 'AWAITING_SCHEDULE_CONFIRMATION',
                       action: 'CANCEL',
                       impactedAptIds: todayApts.map(a => a.id)
                     });
 
                     const msg = `⚠️ *Emergency OPD Cancellation Request*\n\nDoctor, you have *${todayApts.length} confirmed appointments* booked for today.\n\nShould I mark today's OPD as Emergency Cancelled, update their status in Gyrex, and send polite cancellation/reschedule messages to all ${todayApts.length} patients?\n\n👉 Reply *1* or *CONFIRM* to proceed.\n👉 Reply *2* or *NO* to keep appointments unchanged.`;
-                    await sock.sendMessage(remoteJid, { text: msg });
+                    await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'staff_opd_reply', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: msg } });
                     const outStaffCancelAlert = new Date();
                     await prisma.chatMessage.create({ data: { conversationId: conversation.id, direction: 'OUTGOING', messageType: 'text', content: msg, senderName: 'AI Assistant', createdAt: outStaffCancelAlert } });
                     await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessageAt: outStaffCancelAlert } });
                     return;
                   } else if (isPauseToday) {
-                    this.pendingIntents.set(this.getTenantPhoneKey(doctorId, patientPhone), {
+                    this.setActivePendingIntent(doctorId, patientPhone, {
                       type: 'AWAITING_SCHEDULE_CONFIRMATION',
                       action: 'PAUSE',
                       impactedAptIds: todayApts.map(a => a.id)
                     });
 
                     const msg = `Doctor, I received your request to *PAUSE new WhatsApp bookings for today*.\n\n• Existing booked appointments (${todayApts.length}) will remain valid and active.\n• New inquiring patients will be offered tomorrow's slots or clinic walk-in consultations.\n\n👉 Reply *1* or *CONFIRM* to pause today's bookings.\n👉 Reply *2* or *NO* to keep bookings open.`;
-                    await sock.sendMessage(remoteJid, { text: msg });
+                    await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: patientPhone, recipientJid: remoteJid, source: 'staff_opd_reply', correlationId: msgId, conversationId: conversation.id, senderName: 'AI Assistant', payload: { kind: 'text', text: msg } });
                     const outStaffPauseAlert = new Date();
                     await prisma.chatMessage.create({ data: { conversationId: conversation.id, direction: 'OUTGOING', messageType: 'text', content: msg, senderName: 'AI Assistant', createdAt: outStaffPauseAlert } });
                     await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessageAt: outStaffPauseAlert } });
@@ -3063,7 +3463,7 @@ class WhatsAppManager {
                           const patientJid = `${apt.patient.phone.replace(/\D/g, '')}@s.whatsapp.net`;
                           const salutation = formatPatientSalutation(apt.patient || {});
                           const msg = `🔄 *Appointment Rescheduled*\n\nHi ${salutation.greetingName}, the clinic has rescheduled your appointment to *${dateLabel} at ${timeLabel}*. Reply here if this time does not work for you.`;
-                          await sock.sendMessage(patientJid, { text: msg });
+                          await this.sendViaOutboxOrDirect({ sock, doctorId, recipientPhone: apt.patient.phone, recipientJid: patientJid, source: 'reschedule_notice', correlationId: `${apt.id}:${dateLabel}`, senderName: 'Clinic', payload: { kind: 'text', text: msg } });
                           waLogInfo('RESCHEDULE_NOTIFICATION_SENT', { doctorId, phoneHash: redactPhoneHash(apt.patient.phone) });
                         }
                       }
@@ -3224,7 +3624,7 @@ class WhatsAppManager {
                           const maskedPhone = pt.phone ? `${pt.phone.slice(0, -4).replace(/./g, 'x')}${pt.phone.slice(-4)}` : 'N/A';
                           return `  ${i + 1}. ${pt.firstName} ${pt.lastName} | Phone: ${maskedPhone} | Last visit: ${lastVisit}`;
                         });
-                        this.pendingIntents.set(this.getTenantPhoneKey(doctorId, patientPhone), {
+                        this.setActivePendingIntent(doctorId, patientPhone, {
                           type: 'AWAITING_SELECTION',
                           patientName: cleanName,
                           dateStr: cleanDate,
@@ -3249,7 +3649,7 @@ class WhatsAppManager {
                         if (fuzzyMatches.length > 0) {
                           // SCENARIO 4: Fuzzy match - ask to confirm
                           const fuzzyLines = fuzzyMatches.map((pt, i) => `  ${i + 1}. ${pt.firstName} ${pt.lastName} | Phone: ...${pt.phone?.slice(-4) || 'N/A'}`).join('\n');
-                          this.pendingIntents.set(this.getTenantPhoneKey(doctorId, patientPhone), {
+                          this.setActivePendingIntent(doctorId, patientPhone, {
                             type: 'AWAITING_SELECTION',
                             patientName: cleanName,
                             dateStr: cleanDate,
@@ -3259,7 +3659,7 @@ class WhatsAppManager {
                           finalAiReply += `\n\nDoctor, I couldn't find an exact match for *${cleanName}*. Did you mean one of these patients?\n\n${fuzzyLines}\n\nReply with the number to confirm, or share the full name + phone number if this is a new patient.`;
                         } else {
                           // Brand new patient — ask for phone number first
-                          this.pendingIntents.set(this.getTenantPhoneKey(doctorId, patientPhone), {
+                          this.setActivePendingIntent(doctorId, patientPhone, {
                             type: 'AWAITING_PHONE',
                             patientName: cleanName,
                             dateStr: cleanDate,
@@ -4195,10 +4595,20 @@ class WhatsAppManager {
                   }
                 }
 
-                await sock.sendMessage(remoteJid, { text: finalAiReply });
+                const aiDispatch = await this.sendViaOutboxOrDirect({
+                  sock,
+                  doctorId,
+                  recipientPhone: patientPhone,
+                  recipientJid: remoteJid,
+                  source: 'ai_reply',
+                  correlationId: msgId,
+                  conversationId: conversation.id,
+                  senderName: 'AI Assistant',
+                  payload: { kind: 'text', text: finalAiReply },
+                });
                 
                 // Create OUTGOING ChatMessage
-                const outgoingTime = new Date();
+                const outgoingTime = aiDispatch.sentAt;
                 await prisma.chatMessage.create({
                   data: {
                     conversationId: conversation.id,
@@ -4207,6 +4617,9 @@ class WhatsAppManager {
                     content: finalAiReply,
                     senderName: "AI Assistant",
                     createdAt: outgoingTime,
+                    ...(isOutboxEnabled() && aiDispatch.waMessageId
+                      ? { waMessageId: aiDispatch.waMessageId, deliveryStatus: aiDispatch.queuedOnly ? 'PENDING' : 'SENT' }
+                      : {}),
                   }
                 });
                 
@@ -4247,6 +4660,9 @@ class WhatsAppManager {
   }
 
   isConnected(doctorId: string): boolean {
+    if (this.isLocalMockMode()) {
+      return this.clinicHealthState.get(doctorId) === 'CONNECTED_HEALTHY';
+    }
     const sock = this.sockets.get(doctorId);
     return !!sock && this.activeConnections.has(doctorId) && !this.qrCodes.has(doctorId);
   }
@@ -4326,6 +4742,21 @@ class WhatsAppManager {
 
   // Helper to send outbound messages manually (from inbox or campaigns)
   async sendMessage(doctorId: string, phone: string, text: string, senderName: string = "Clinic AI") {
+    if (this.isLocalMockMode()) {
+      waLogInfo('LOCAL_MOCK_OUTBOUND_SUPPRESSED', {
+        doctorId,
+        phoneHash: redactPhoneHash(phone),
+        contentLength: text.length,
+        senderName,
+      });
+      return { key: { id: `mock_${Date.now()}` }, mock: true };
+    }
+    // L2: Explicit owner-active check before attempting outbound WhatsApp send
+    if (!this.isOwnerActive()) {
+      const err = new Error("WhatsApp owner lock is not active on this process. Outbound send rejected.");
+      waLogWarn('SEND_REJECTED_NOT_OWNER', { doctorId, phoneHash: redactPhoneHash(phone) });
+      throw err;
+    }
     const sock = this.sockets.get(doctorId);
     if (!sock || !this.activeConnections.has(doctorId)) {
       const err = new Error("WhatsApp is not connected or device is logged out. Please connect your device in WhatsApp Settings.");
@@ -4365,8 +4796,16 @@ class WhatsAppManager {
     }
     this.lastMessageSentAt.set(doctorId, Date.now());
 
-    const sent = await sock.sendMessage(jid, { text, linkPreview: null } as any);
-    if (!sent) {
+    const dispatchRes = await this.sendViaOutboxOrDirect({
+      sock,
+      doctorId,
+      recipientPhone: cleanPhone,
+      recipientJid: jid,
+      source: `api_send:${senderName}`,
+      senderName,
+      payload: { kind: 'text', text, linkPreview: null },
+    });
+    if (!dispatchRes) {
       const err = new Error("Failed to deliver message via WhatsApp. Please check WhatsApp connection status.");
       logSystemError(err, {
         path: 'whatsapp-manager:sendMessage',
@@ -4380,6 +4819,8 @@ class WhatsAppManager {
     if (senderName !== "AI Assistant" && senderName !== "Clinic AI") {
       this.recordHumanTakeover(doctorId, cleanPhone, 30);
     }
+
+    const sentDate = dispatchRes.sentAt;
 
     // Ensure Conversation & ChatMessage are recorded in WhatsApp CRM
     let createdMessage: any = null;
@@ -4395,13 +4836,6 @@ class WhatsAppManager {
           ]
         }
       });
-
-      // Extract exact message timestamp from WhatsApp sent response
-      let sentDate = new Date();
-      if (sent && (sent as any).messageTimestamp) {
-        const ts = Number((sent as any).messageTimestamp);
-        if (ts > 0) sentDate = new Date(ts * 1000);
-      }
 
       if (!conversation) {
         const pt = await prisma.patient.findFirst({
@@ -4442,6 +4876,9 @@ class WhatsAppManager {
           content: text,
           senderName,
           createdAt: sentDate,
+          ...(isOutboxEnabled() && dispatchRes.waMessageId
+            ? { waMessageId: dispatchRes.waMessageId, deliveryStatus: dispatchRes.queuedOnly ? 'PENDING' : 'SENT' }
+            : {}),
         }
       });
     } catch (crmErr) {
@@ -4452,51 +4889,69 @@ class WhatsAppManager {
   }
 
   async sendDocument(doctorId: string, phone: string, buffer: Buffer, fileName: string, caption?: string) {
+    if (!this.isLocalMockMode() && !this.isOwnerActive()) {
+      throw new Error("WhatsApp owner lock is not active on this process");
+    }
     const sock = this.sockets.get(doctorId);
-    if (!sock) throw new Error("WhatsApp not connected for this doctor");
-    
-    const cleanPhone = this.normalizePhone(phone);
-    const jid = `${cleanPhone}@s.whatsapp.net`;
-    const sent = await sock.sendMessage(jid, { 
-      document: buffer, 
-      mimetype: 'application/pdf', 
-      fileName: fileName,
-      caption: caption 
-    });
-
-    let sentDate = new Date();
-    if (sent && (sent as any).messageTimestamp) {
-      const ts = Number((sent as any).messageTimestamp);
-      if (ts > 0) sentDate = new Date(ts * 1000);
+    if (!this.isLocalMockMode() && !isOutboxEnabled() && !sock) {
+      throw new Error("WhatsApp not connected for this doctor");
     }
 
+    const cleanPhone = this.normalizePhone(phone);
+    const jid = `${cleanPhone}@s.whatsapp.net`;
+    const res = await this.sendViaOutboxOrDirect({
+      sock,
+      doctorId,
+      recipientPhone: cleanPhone,
+      recipientJid: jid,
+      source: 'document',
+      payload: {
+        kind: 'document',
+        mimetype: 'application/pdf',
+        fileName,
+        caption,
+      },
+      ephemeralBuffer: buffer,
+    });
+
     this.recordHumanTakeover(doctorId, cleanPhone, 30);
-    return { cleanPhone, sentDate };
+    return { cleanPhone, sentDate: res.sentAt };
   }
 
   async sendImage(doctorId: string, phone: string, buffer: Buffer, caption?: string) {
+    if (!this.isLocalMockMode() && !this.isOwnerActive()) {
+      throw new Error("WhatsApp owner lock is not active on this process");
+    }
     const sock = this.sockets.get(doctorId);
-    if (!sock) throw new Error("WhatsApp not connected for this doctor");
-    
-    const cleanPhone = this.normalizePhone(phone);
-    const jid = `${cleanPhone}@s.whatsapp.net`;
-    const sent = await sock.sendMessage(jid, { 
-      image: buffer, 
-      caption: caption 
-    });
-
-    let sentDate = new Date();
-    if (sent && (sent as any).messageTimestamp) {
-      const ts = Number((sent as any).messageTimestamp);
-      if (ts > 0) sentDate = new Date(ts * 1000);
+    if (!this.isLocalMockMode() && !isOutboxEnabled() && !sock) {
+      throw new Error("WhatsApp not connected for this doctor");
     }
 
+    const cleanPhone = this.normalizePhone(phone);
+    const jid = `${cleanPhone}@s.whatsapp.net`;
+    const res = await this.sendViaOutboxOrDirect({
+      sock,
+      doctorId,
+      recipientPhone: cleanPhone,
+      recipientJid: jid,
+      source: 'image',
+      payload: {
+        kind: 'image',
+        caption,
+      },
+      ephemeralBuffer: buffer,
+    });
+
     this.recordHumanTakeover(doctorId, cleanPhone, 30);
-    return { cleanPhone, sentDate };
+    return { cleanPhone, sentDate: res.sentAt };
   }
 
   // Auto-connect all saved sessions on boot
   async autoConnectAll() {
+    if (this.isLocalMockMode()) {
+      waLogInfo('AUTO_CONNECT_SKIPPED_LOCAL_MOCK_MODE');
+      return;
+    }
     if (this.isShuttingDown || !this.ownerLock.isOwner()) {
       waLogWarn('AUTO_CONNECT_SKIPPED_NO_OWNER_LOCK');
       return;
@@ -4509,6 +4964,12 @@ class WhatsAppManager {
       if (!dir.isDirectory()) continue;
       const doctorId = dir.name;
       if (!ALLOWED_SESSION_ID_REGEX.test(doctorId)) continue;
+      const pauseMarker = readPauseMarker(getDoctorSessionDir(doctorId));
+      if (pauseMarker) {
+        this.clinicHealthState.set(doctorId, pauseMarker.state);
+        waLogWarn('AUTO_CONNECT_SKIPPED_PAUSED_MARKER', { doctorId, state: pauseMarker.state, statusCode: pauseMarker.statusCode });
+        continue;
+      }
       if (this.hasSavedSession(doctorId)) {
         if (!this.isConnected(doctorId) && !this.connectingDoctors.has(doctorId)) {
           waLogInfo('AUTO_CONNECTING_SAVED_SESSION', { doctorId });
@@ -4520,6 +4981,10 @@ class WhatsAppManager {
 
   // Persistent 24/7 background watchdog — strictly respects terminal states, active retry timers & 60m cooldowns
   startWatchdog() {
+    if (this.isLocalMockMode()) {
+      waLogInfo('WATCHDOG_SKIPPED_LOCAL_MOCK_MODE');
+      return;
+    }
     if (this.watchdogTimer || this.isShuttingDown || !this.ownerLock.isOwner()) return;
     waLogInfo('WATCHDOG_STARTED');
 
@@ -4535,6 +5000,11 @@ class WhatsAppManager {
           if (!dir.isDirectory()) continue;
           const doctorId = dir.name;
           if (!ALLOWED_SESSION_ID_REGEX.test(doctorId)) continue;
+          const pauseMarker = readPauseMarker(getDoctorSessionDir(doctorId));
+          if (pauseMarker) {
+            this.clinicHealthState.set(doctorId, pauseMarker.state);
+            continue;
+          }
           if (!this.hasSavedSession(doctorId)) continue;
 
           const state: ClinicConnectionHealthState =
