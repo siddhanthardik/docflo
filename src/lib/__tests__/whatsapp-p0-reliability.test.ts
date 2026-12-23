@@ -14,6 +14,10 @@ import {
   clearPauseMarker,
   backupCredsAtomically,
   ensureHealthyCredsOrRecover,
+  recordBadSessionFailure,
+  readBadSessionState,
+  clearBadSessionState,
+  BAD_SESSION_EPISODE_WINDOW_MS,
 } from '@/lib/whatsapp-session-safety';
 import {
   classifyDisconnect,
@@ -29,7 +33,14 @@ import {
   redactTextForLog,
   redactErrorForLog,
 } from '@/lib/whatsapp-log-redactor';
-import { getDoctorSessionDir } from '@/lib/whatsapp-manager';
+import {
+  getDoctorSessionDir,
+  STABLE_CONNECTION_DURATION_MS,
+  isCurrentSocketEvent,
+  summarizeUpsertBatchForDiagnostics,
+  whatsappManager,
+} from '@/lib/whatsapp-manager';
+import { isAppendSyncEnabled } from '@/lib/whatsapp-inbound-sync';
 
 class MockPgClient extends EventEmitter implements PgLockClient {
   connected = false;
@@ -558,7 +569,7 @@ describe('P0 Hardening (H1 / H2 / H3): Pause Persistence, Clinic Lock Isolation 
     }
   });
 
-  it('Fix 1 & Fix 3: QR GET never passes operatorResume, POST requires auth/entitlement, and deploy.sh enforces strict failure guards', () => {
+  it('Fix 1 & Correction C & Fix 3: QR GET never passes operatorResume, ordinary POST never clears markers, explicit operator_resume writes AuditLog, and deploy.sh enforces failure guards', () => {
     const qrRouteSrc = fs.readFileSync(
       path.resolve(process.cwd(), 'src/app/api/whatsapp/qr/route.ts'),
       'utf8'
@@ -567,11 +578,15 @@ describe('P0 Hardening (H1 / H2 / H3): Pause Persistence, Clinic Lock Isolation 
     const postSection = qrRouteSrc.slice(qrRouteSrc.indexOf('export async function POST'), qrRouteSrc.indexOf('export async function DELETE'));
     const deleteSection = qrRouteSrc.slice(qrRouteSrc.indexOf('export async function DELETE'));
 
-    // GET ?action=connect must NEVER pass operatorResume: true
+    // GET ?action=connect must NEVER pass operatorResume
     expect(getSection).not.toContain('operatorResume');
-    // POST must enforce entitlementGuard and pass operatorResume: true
+    // POST must enforce entitlementGuard, require explicit action === "operator_resume", and write AuditLog
     expect(postSection).toContain('entitlementGuard');
-    expect(postSection).toContain('operatorResume: true');
+    expect(postSection).not.toContain('operatorResume: true');
+    expect(postSection).toContain('action === "operator_resume"');
+    expect(postSection).toContain('operatorResume: isExplicitOperatorResume');
+    expect(postSection).toContain('prisma.auditLog.create');
+    expect(postSection).toContain('WHATSAPP_OPERATOR_RESUME');
     // DELETE must enforce auth and entitlementGuard
     expect(deleteSection).toContain('getSessionData');
     expect(deleteSection).toContain('entitlementGuard');
@@ -583,5 +598,155 @@ describe('P0 Hardening (H1 / H2 / H3): Pause Persistence, Clinic Lock Isolation 
     expect(deploySrc).not.toContain('planmyhospital.com');
     expect(deploySrc.indexOf('npm run build')).toBeLessThan(deploySrc.indexOf('pm2 stop docflo'));
     expect(deploySrc).toContain('sleep 6');
+  });
+});
+
+describe('P0 Bad-Session (500) Recovery & Inbound Event Diagnostics (Corrections A–D)', () => {
+  it('breaks open-then-500 flap loop on 4th failure within 30-min fixed episode window and resets after window expiry', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gyrex-bad500-'));
+    try {
+      const t0 = 1_790_000_000_000;
+      const s1 = await recordBadSessionFailure(tmpDir, { reason: 'Stream Errored (ack)', openDurationMs: 4200, now: t0 });
+      const s2 = await recordBadSessionFailure(tmpDir, { reason: 'Stream Errored (ack)', openDurationMs: 3900, now: t0 + 35_000 });
+      const s3 = await recordBadSessionFailure(tmpDir, { reason: 'Stream Errored (ack)', openDurationMs: 4100, now: t0 + 130_000 });
+      const s4 = await recordBadSessionFailure(tmpDir, { reason: 'Stream Errored (ack)', openDurationMs: 3800, now: t0 + 440_000 });
+
+      expect(s1.consecutiveFailures).toBe(1);
+      expect(s2.consecutiveFailures).toBe(2);
+      expect(s3.consecutiveFailures).toBe(3);
+      expect(s4.consecutiveFailures).toBe(4);
+      // Fixed episode window preserves original episodeStartAt
+      expect(s4.episodeStartAt).toBe(s1.episodeStartAt);
+
+      // Even if in-memory attemptNumber is 1 (e.g., after brief open or restart), badSessionCount=3 retries and 4 halts
+      const d3 = classifyDisconnect({ statusCode: 500, isRegistered: true, attemptNumber: 1, badSessionCount: 3 });
+      expect(d3.shouldRetry).toBe(true);
+      expect(d3.nextState).toBe('RETRYING');
+
+      const d4 = classifyDisconnect({ statusCode: 500, isRegistered: true, attemptNumber: 1, badSessionCount: 4 });
+      expect(d4.shouldRetry).toBe(false);
+      expect(d4.nextState).toBe('DEGRADED');
+      expect(d4.preserveCreds).toBe(true);
+      expect(d4.urgentOpsAlert).toBe(true);
+      expect(d4.diagnosticLabel).toBe('BAILEYS_500_BAD_SESSION_LOOP');
+
+      // After fixed 30-minute episode window elapses, a new episode starts cleanly at 1
+      const sNew = await recordBadSessionFailure(tmpDir, {
+        reason: 'Stream Errored (ack)',
+        openDurationMs: 5000,
+        now: t0 + BAD_SESSION_EPISODE_WINDOW_MS + 1000,
+      });
+      expect(sNew.consecutiveFailures).toBe(1);
+      expect(sNew.episodeStartAt).not.toBe(s1.episodeStartAt);
+
+      expect(clearBadSessionState(tmpDir)).toBe(true);
+      expect(readBadSessionState(tmpDir)).toBeNull();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Correction D.1: rejects stale socket events when sockets.get(doctorId) is undefined, replaced, or generation mismatched', () => {
+    const sockA = { id: 'sockA' };
+    const sockB = { id: 'sockB' };
+
+    // sockets.get(doctorId) is undefined -> MUST reject even if generation matches
+    expect(isCurrentSocketEvent(1, 1, undefined, sockA)).toBe(false);
+    // sockets.get(doctorId) replaced by sockB -> MUST reject sockA
+    expect(isCurrentSocketEvent(1, 1, sockB, sockA)).toBe(false);
+    // generation advanced -> MUST reject
+    expect(isCurrentSocketEvent(2, 1, sockA, sockA)).toBe(false);
+    // both undefined -> MUST reject
+    expect(isCurrentSocketEvent(1, 1, undefined, undefined)).toBe(false);
+    // exact current generation and socket identity -> ACCEPT
+    expect(isCurrentSocketEvent(2, 2, sockB, sockB)).toBe(true);
+  });
+
+  it('Correction D.2: separates CONNECTION_STABLE (120s, no 60s shortcut) from INBOUND_HEALTHY', () => {
+    expect(STABLE_CONNECTION_DURATION_MS).toBe(120_000);
+
+    const mgr = whatsappManager as any;
+    const testDocId = 'cm000000000000000000000009';
+    try {
+      // Simulate connected clinic that reached 120s continuous open WITHOUT any inbound notify messages
+      mgr.activeConnections.add(testDocId);
+      mgr.sockets.set(testDocId, { mock: true });
+      mgr.clinicHealthState.set(testDocId, 'CONNECTED_HEALTHY');
+      mgr.connectionStable.set(testDocId, true);
+      mgr.inboundHealthy.set(testDocId, false);
+      mgr.lastInboundNotifyAt.delete(testDocId);
+
+      const statusBeforeInbound = whatsappManager.getConnectionStatus(testDocId);
+      expect(statusBeforeInbound.status).toBe('CONNECTED');
+      expect(statusBeforeInbound.connectionStable).toBe(true);
+      expect(statusBeforeInbound.inboundHealthy).toBe(false);
+      expect(statusBeforeInbound.lastInboundNotifyAt).toBeNull();
+
+      // Once a real inbound notify message is processed, inboundHealthy flips independently
+      const notifyTs = Date.now();
+      mgr.inboundHealthy.set(testDocId, true);
+      mgr.lastInboundNotifyAt.set(testDocId, notifyTs);
+      const statusAfterInbound = whatsappManager.getConnectionStatus(testDocId);
+      expect(statusAfterInbound.connectionStable).toBe(true);
+      expect(statusAfterInbound.inboundHealthy).toBe(true);
+      expect(statusAfterInbound.lastInboundNotifyAt).toBe(new Date(notifyTs).toISOString());
+    } finally {
+      mgr.activeConnections.delete(testDocId);
+      mgr.sockets.delete(testDocId);
+      mgr.clinicHealthState.delete(testDocId);
+      mgr.connectionStable.delete(testDocId);
+      mgr.inboundHealthy.delete(testDocId);
+      mgr.lastInboundNotifyAt.delete(testDocId);
+    }
+  });
+
+  it('Correction D.3: serializes concurrent persistent bad-session failure updates without lost increments', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gyrex-bad500-conc-'));
+    try {
+      const t0 = 1_790_000_000_000;
+      const results = await Promise.all([
+        recordBadSessionFailure(tmpDir, { reason: 'Stream Errored (ack) #1', openDurationMs: 2000, now: t0 }),
+        recordBadSessionFailure(tmpDir, { reason: 'Stream Errored (ack) #2', openDurationMs: 2100, now: t0 + 10 }),
+        recordBadSessionFailure(tmpDir, { reason: 'Stream Errored (ack) #3', openDurationMs: 2200, now: t0 + 20 }),
+        recordBadSessionFailure(tmpDir, { reason: 'Stream Errored (ack) #4', openDurationMs: 2300, now: t0 + 30 }),
+      ]);
+
+      expect(results.map((r) => r.consecutiveFailures)).toEqual([1, 2, 3, 4]);
+      const finalPersisted = readBadSessionState(tmpDir);
+      expect(finalPersisted?.consecutiveFailures).toBe(4);
+
+      // Marker file alone in an empty session dir must NOT trigger corrupt-creds quarantine
+      expect(ensureHealthyCredsOrRecover(tmpDir)).toEqual({ status: 'EMPTY_DIR' });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('produces privacy-safe MESSAGES_UPSERT_DIAGNOSTIC counts with zero PHI and keeps WA_APPEND_SYNC_ENABLED false', () => {
+    expect(isAppendSyncEnabled()).toBe(false);
+
+    const summary = summarizeUpsertBatchForDiagnostics([
+      { key: { remoteJid: '919876543210@s.whatsapp.net', fromMe: false }, message: { conversation: 'Secret patient symptoms' } },
+      { key: { remoteJid: '123456789012345@lid', fromMe: false }, messageStubType: 2, message: null },
+      { key: { remoteJid: '919876543210@s.whatsapp.net', fromMe: true }, message: { conversation: 'Doctor reply' } },
+      { key: { remoteJid: '120363000000@g.us', fromMe: false }, message: { conversation: 'Group msg' } },
+    ]);
+
+    expect(summary).toEqual({
+      total: 4,
+      fromMe: 1,
+      group: 1,
+      broadcast: 0,
+      newsletter: 0,
+      direct: 3,
+      lid: 1,
+      ciphertextStub: 1,
+      missingMessage: 1,
+    });
+
+    const serialized = JSON.stringify(summary);
+    expect(serialized).not.toContain('9876543210');
+    expect(serialized).not.toContain('Secret patient');
+    expect(serialized).not.toContain('s.whatsapp.net');
   });
 });

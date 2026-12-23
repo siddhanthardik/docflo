@@ -49,6 +49,8 @@ import {
   clearPauseMarker,
   backupCredsAtomically,
   ensureHealthyCredsOrRecover,
+  recordBadSessionFailure,
+  clearBadSessionState,
 } from '@/lib/whatsapp-session-safety';
 import {
   WhatsAppOutboxDispatcher,
@@ -66,6 +68,73 @@ import {
 
 const ALLOWED_SESSION_ID_REGEX = /^(PLATFORM_SUPERADMIN|c[a-z0-9]{20,32})$/;
 const PENDING_INTENT_TTL_MS = 15 * 60 * 1000; // M1: 15-minute TTL for staff pending intents
+export const STABLE_CONNECTION_DURATION_MS = 120 * 1000; // 120s continuous open required before clearing failure counters
+
+/**
+ * Strict socket identity & generation guard:
+ * Rejects stale callbacks if generation changed OR if sockets.get(doctorId) is undefined / replaced.
+ */
+export function isCurrentSocketEvent(
+  currentGen: number | undefined,
+  eventGen: number,
+  currentSock: unknown,
+  eventSock: unknown
+): boolean {
+  return currentGen === eventGen && currentSock !== undefined && currentSock === eventSock;
+}
+
+/**
+ * Privacy-safe aggregate summary of a Baileys messages.upsert batch.
+ * NEVER logs JIDs, phone numbers, message text, or cryptographic keys.
+ */
+export function summarizeUpsertBatchForDiagnostics(messages: any[]): {
+  total: number;
+  fromMe: number;
+  group: number;
+  broadcast: number;
+  newsletter: number;
+  direct: number;
+  lid: number;
+  ciphertextStub: number;
+  missingMessage: number;
+} {
+  const counts = {
+    total: Array.isArray(messages) ? messages.length : 0,
+    fromMe: 0,
+    group: 0,
+    broadcast: 0,
+    newsletter: 0,
+    direct: 0,
+    lid: 0,
+    ciphertextStub: 0,
+    missingMessage: 0,
+  };
+  if (!Array.isArray(messages)) return counts;
+
+  for (const msg of messages) {
+    if (msg?.key?.fromMe) counts.fromMe += 1;
+    const jid = typeof msg?.key?.remoteJid === 'string' ? msg.key.remoteJid : '';
+    if (jid.endsWith('@g.us') || jid.includes('@g.us') || Boolean(msg?.key?.participant)) {
+      counts.group += 1;
+    } else if (jid.includes('@broadcast')) {
+      counts.broadcast += 1;
+    } else if (jid.includes('@newsletter')) {
+      counts.newsletter += 1;
+    } else if (jid.endsWith('@lid')) {
+      counts.lid += 1;
+      counts.direct += 1;
+    } else if (jid) {
+      counts.direct += 1;
+    }
+    if (msg?.messageStubType === 2) {
+      counts.ciphertextStub += 1;
+    }
+    if (!msg?.message) {
+      counts.missingMessage += 1;
+    }
+  }
+  return counts;
+}
 
 // Obfuscate directory resolution from Next.js Turbopack / Webpack static file tracer
 function getAuthBaseDir(): string {
@@ -113,6 +182,11 @@ class WhatsAppManager {
   private mockOwnerActive = false;
   private socketGeneration: Map<string, number> = new Map();
   private reconnectTimers: Map<string, NodeJS.Timeout> = new Map();
+  private stableResetTimers: Map<string, NodeJS.Timeout> = new Map();
+  private connectionStable: Map<string, boolean> = new Map();
+  private inboundHealthy: Map<string, boolean> = new Map();
+  private lastInboundNotifyAt: Map<string, number> = new Map();
+  private pendingNotificationsReady: Map<string, boolean> = new Map();
   private clinicHealthState: Map<string, ClinicConnectionHealthState> = new Map();
   private retryExhaustedAt: Map<string, number> = new Map();
   private consecutive515Count: Map<string, number> = new Map();
@@ -702,7 +776,16 @@ class WhatsAppManager {
     }
   }
 
+  private cancelStableResetTimer(doctorId: string) {
+    const timer = this.stableResetTimers.get(doctorId);
+    if (timer) {
+      clearTimeout(timer);
+      this.stableResetTimers.delete(doctorId);
+    }
+  }
+
   private teardownSocket(doctorId: string, existingSock?: ReturnType<typeof makeWASocket>) {
+    this.cancelStableResetTimer(doctorId);
     const sock = existingSock ?? this.sockets.get(doctorId);
     if (!sock) return;
     try {
@@ -741,6 +824,10 @@ class WhatsAppManager {
       clearTimeout(timer);
       this.reconnectTimers.delete(doctorId);
     }
+    for (const [doctorId, timer] of this.stableResetTimers.entries()) {
+      clearTimeout(timer);
+      this.stableResetTimers.delete(doctorId);
+    }
     for (const [doctorId, sock] of Array.from(this.sockets.entries())) {
       // Bump generation so late close callbacks are ignored
       this.socketGeneration.set(doctorId, (this.socketGeneration.get(doctorId) || 0) + 1);
@@ -748,6 +835,9 @@ class WhatsAppManager {
       this.connectingDoctors.delete(doctorId);
       this.activeConnections.delete(doctorId);
       this.connectionOpenAt.delete(doctorId);
+      this.connectionStable.set(doctorId, false);
+      this.inboundHealthy.set(doctorId, false);
+      this.pendingNotificationsReady.set(doctorId, false);
       this.clinicHealthState.set(doctorId, 'DISCONNECTED');
     }
   }
@@ -824,6 +914,7 @@ class WhatsAppManager {
   clearSession(doctorId: string, reason: string = 'manual_logout') {
     waLogInfo('CLEARING_SESSION_STATE', { doctorId, reason });
     this.cancelReconnectTimer(doctorId);
+    this.cancelStableResetTimer(doctorId);
     this.socketGeneration.set(doctorId, (this.socketGeneration.get(doctorId) || 0) + 1);
     this.teardownSocket(doctorId);
 
@@ -833,6 +924,10 @@ class WhatsAppManager {
     this.reconnectAttempts.delete(doctorId);
     this.lastConnectAttempt.delete(doctorId);
     this.connectionOpenAt.delete(doctorId);
+    this.connectionStable.delete(doctorId);
+    this.inboundHealthy.delete(doctorId);
+    this.lastInboundNotifyAt.delete(doctorId);
+    this.pendingNotificationsReady.delete(doctorId);
     this.lastMessageSentAt.delete(doctorId);
     this.consecutive515Count.delete(doctorId);
     this.retryExhaustedAt.delete(doctorId);
@@ -1093,6 +1188,10 @@ class WhatsAppManager {
     if (existingPauseMarker) {
       if (options.operatorResume) {
         clearPauseMarker(sessionDir);
+        clearBadSessionState(sessionDir);
+        this.reconnectAttempts.delete(doctorId);
+        this.consecutive515Count.delete(doctorId);
+        this.retryExhaustedAt.delete(doctorId);
         waLogInfo('OPERATOR_CLEARED_PAUSE_MARKER', { doctorId, previousState: existingPauseMarker.state });
       } else {
         this.clinicHealthState.set(doctorId, existingPauseMarker.state);
@@ -1104,6 +1203,11 @@ class WhatsAppManager {
         });
         return;
       }
+    } else if (options.operatorResume) {
+      clearBadSessionState(sessionDir);
+      this.reconnectAttempts.delete(doctorId);
+      this.consecutive515Count.delete(doctorId);
+      this.retryExhaustedAt.delete(doctorId);
     }
 
     // 1. Guard against in-flight connection attempts
@@ -1136,6 +1240,7 @@ class WhatsAppManager {
 
     let keepClinicLock = false;
     this.cancelReconnectTimer(doctorId);
+    this.cancelStableResetTimer(doctorId);
     this.lastConnectAttempt.set(doctorId, now);
     this.connectingDoctors.add(doctorId);
     this.clinicHealthState.set(doctorId, 'CONNECTING');
@@ -1243,19 +1348,30 @@ class WhatsAppManager {
       keepClinicLock = true;
 
       sock.ev.on('creds.update', async () => {
-        if (this.socketGeneration.get(doctorId) !== myGen || this.sockets.get(doctorId) !== sock) {
+        if (!isCurrentSocketEvent(this.socketGeneration.get(doctorId), myGen, this.sockets.get(doctorId), sock)) {
           return;
         }
         await safeSaveCreds();
       });
 
-      sock.ev.on('connection.update', (update) => {
-        // Stale socket guard: ignore callbacks from superseded sockets
-        if (this.socketGeneration.get(doctorId) !== myGen) {
+      sock.ev.on('connection.update', async (update) => {
+        // Correction A: Strict socket identity AND generation guard
+        // Rejects late/stale events if generation changed OR sockets.get(doctorId) is undefined / replaced
+        if (!isCurrentSocketEvent(this.socketGeneration.get(doctorId), myGen, this.sockets.get(doctorId), sock)) {
           return;
         }
 
         const { connection, lastDisconnect, qr } = update;
+
+        if (update.receivedPendingNotifications) {
+          this.pendingNotificationsReady.set(doctorId, true);
+          const openedAt = this.connectionOpenAt.get(doctorId);
+          waLogInfo('PENDING_NOTIFICATIONS_RECEIVED', {
+            doctorId,
+            gen: myGen,
+            openDurationMs: openedAt ? Date.now() - openedAt : null,
+          });
+        }
 
         if (qr) {
           waLogInfo('QR_GENERATED', { doctorId, gen: myGen });
@@ -1263,6 +1379,15 @@ class WhatsAppManager {
         }
 
         if (connection === 'close') {
+          const openedAt = this.connectionOpenAt.get(doctorId);
+          const openDurationMs = openedAt ? Date.now() - openedAt : null;
+          const wasStable = this.connectionStable.get(doctorId) === true;
+
+          this.cancelStableResetTimer(doctorId);
+          this.connectionStable.set(doctorId, false);
+          this.inboundHealthy.set(doctorId, false);
+          this.pendingNotificationsReady.set(doctorId, false);
+
           if (this.sockets.get(doctorId) === sock) {
             this.sockets.delete(doctorId);
           }
@@ -1283,12 +1408,22 @@ class WhatsAppManager {
             ? (this.consecutive515Count.get(doctorId) || 0)
             : 0;
 
+          let badSessionCount: number | undefined;
+          if (statusCode === DisconnectReason.badSession) {
+            const badState = await recordBadSessionFailure(sessionDir, {
+              reason: errInfo.errorMessage || 'badSession_500',
+              openDurationMs,
+            });
+            badSessionCount = badState.consecutiveFailures;
+          }
+
           const decision = classifyDisconnect({
             statusCode,
             errorMessage: errInfo.errorMessage,
             isRegistered,
             attemptNumber: nextAttempt,
             consecutive515Count: prev515,
+            badSessionCount,
           });
 
           waLogWarn('CONNECTION_CLOSED', {
@@ -1300,6 +1435,9 @@ class WhatsAppManager {
             nextState: decision.nextState,
             attempt: nextAttempt,
             maxRetries: decision.maxRetries,
+            badSessionCount: badSessionCount ?? null,
+            openDurationMs,
+            wasStable,
             diagnosticLabel: decision.diagnosticLabel,
             error: errInfo,
           });
@@ -1440,33 +1578,72 @@ class WhatsAppManager {
           if (timer.unref) timer.unref();
           this.reconnectTimers.set(doctorId, timer);
         } else if (connection === 'open') {
-          waLogInfo('CONNECTION_OPEN_VERIFIED', { doctorId, gen: myGen });
+          waLogInfo('CONNECTION_OPEN_VERIFIED', {
+            doctorId,
+            gen: myGen,
+            connectionStable: false,
+            inboundHealthy: false,
+            stableThresholdSec: Math.round(STABLE_CONNECTION_DURATION_MS / 1000),
+          });
           clearPauseMarker(sessionDir);
           this.sockets.set(doctorId, sock);
-      keepClinicLock = true;
+          keepClinicLock = true;
           this.qrCodes.delete(doctorId);
           this.connectingDoctors.delete(doctorId);
           this.activeConnections.add(doctorId);
-          this.reconnectAttempts.delete(doctorId);
-          this.consecutive515Count.delete(doctorId);
-          this.retryExhaustedAt.delete(doctorId);
           this.clinicHealthState.set(doctorId, 'CONNECTED_HEALTHY');
           this.connectionOpenAt.set(doctorId, Date.now()); // Start 10s warm-up timer
+          this.connectionStable.set(doctorId, false);
+          this.inboundHealthy.set(doctorId, false);
+          this.pendingNotificationsReady.set(doctorId, false);
 
-          // Auto-resolve any previous WhatsApp Disconnected alerts now that connection is active
-          prisma.notification.updateMany({
-            where: {
+          // Approved Parameter 3 & 4 + Correction B:
+          // Require 120s continuous open before resetting failure counters (NO 60s early shortcut).
+          // CONNECTION_STABLE is strictly separated from INBOUND_HEALTHY.
+          this.cancelStableResetTimer(doctorId);
+          const stableTimer = setTimeout(() => {
+            this.stableResetTimers.delete(doctorId);
+            if (
+              this.isShuttingDown ||
+              !this.ownerLock.isOwner() ||
+              !isCurrentSocketEvent(this.socketGeneration.get(doctorId), myGen, this.sockets.get(doctorId), sock) ||
+              !this.activeConnections.has(doctorId)
+            ) {
+              return;
+            }
+            this.connectionStable.set(doctorId, true);
+            this.reconnectAttempts.delete(doctorId);
+            this.consecutive515Count.delete(doctorId);
+            this.retryExhaustedAt.delete(doctorId);
+            clearBadSessionState(sessionDir);
+
+            const opened = this.connectionOpenAt.get(doctorId);
+            waLogInfo('CONNECTION_STABLE_CONFIRMED', {
               doctorId,
-              title: { contains: "WhatsApp Disconnected" },
-              isRead: false
-            },
-            data: { isRead: true }
-          }).catch((e) => waLogError('CLEAR_DISCONNECT_NOTIFS_FAILED', { doctorId, err: redactErrorForLog(e) }));
+              gen: myGen,
+              openDurationMs: opened ? Date.now() - opened : STABLE_CONNECTION_DURATION_MS,
+              connectionStable: true,
+              inboundHealthy: this.inboundHealthy.get(doctorId) === true,
+              receivedPendingNotifications: this.pendingNotificationsReady.get(doctorId) === true,
+            });
+
+            // Auto-resolve unread WhatsApp Disconnected alerts only after 120s continuous stability
+            prisma.notification.updateMany({
+              where: {
+                doctorId,
+                title: { contains: "WhatsApp Disconnected" },
+                isRead: false
+              },
+              data: { isRead: true }
+            }).catch((e) => waLogError('CLEAR_DISCONNECT_NOTIFS_FAILED', { doctorId, err: redactErrorForLog(e) }));
+          }, STABLE_CONNECTION_DURATION_MS);
+          if (stableTimer.unref) stableTimer.unref();
+          this.stableResetTimers.set(doctorId, stableTimer);
         }
       });
 
       sock.ev.on('messages.update', async (updates) => {
-        if (this.socketGeneration.get(doctorId) !== myGen || this.sockets.get(doctorId) !== sock) {
+        if (!isCurrentSocketEvent(this.socketGeneration.get(doctorId), myGen, this.sockets.get(doctorId), sock)) {
           return;
         }
         if (!isOutboxEnabled()) return;
@@ -1487,12 +1664,30 @@ class WhatsAppManager {
       });
 
       sock.ev.on('messages.upsert', async (m) => {
-        if (this.socketGeneration.get(doctorId) !== myGen || this.sockets.get(doctorId) !== sock) {
+        if (!isCurrentSocketEvent(this.socketGeneration.get(doctorId), myGen, this.sockets.get(doctorId), sock)) {
           return;
         }
-        waLogInfo('MESSAGES_UPSERT_RECEIVED', { doctorId, type: m.type, count: m.messages.length, gen: myGen });
+        const openedAt = this.connectionOpenAt.get(doctorId);
+        const batchDiag = summarizeUpsertBatchForDiagnostics(m.messages);
+        waLogInfo('MESSAGES_UPSERT_DIAGNOSTIC', {
+          doctorId,
+          gen: myGen,
+          upsertType: m.type,
+          batchCount: batchDiag.total,
+          openDurationMs: openedAt ? Date.now() - openedAt : null,
+          receivedPendingNotifications: this.pendingNotificationsReady.get(doctorId) === true,
+          appendSyncEnabled: isAppendSyncEnabled(),
+          counts: batchDiag,
+        });
 
         if (m.type === 'notify') {
+          const hasProcessableInbound = m.messages.some(
+            (msg) => !msg?.key?.fromMe && Boolean(msg?.message) && msg?.messageStubType !== 2
+          );
+          if (hasProcessableInbound) {
+            this.inboundHealthy.set(doctorId, true);
+            this.lastInboundNotifyAt.set(doctorId, Date.now());
+          }
           for (const msg of m.messages) {
             await this.processSingleIncomingMessage(sock, doctorId, msg, myGen, { upsertType: 'notify' });
           }
@@ -1549,7 +1744,7 @@ class WhatsAppManager {
     myGen: number,
     upsertOptions: { upsertType?: 'notify' | 'append'; suppressAiForHumanFollowup?: boolean } = {}
   ): Promise<void> {
-    if (this.socketGeneration.get(doctorId) !== myGen || this.sockets.get(doctorId) !== sock) {
+    if (!isCurrentSocketEvent(this.socketGeneration.get(doctorId), myGen, this.sockets.get(doctorId), sock)) {
       return;
     }
     if (msg.key.fromMe) {
@@ -4680,6 +4875,9 @@ class WhatsAppManager {
   getConnectionStatus(doctorId: string): {
     status: 'CONNECTED' | 'SCAN_QR' | 'CONNECTING' | 'DISCONNECTED';
     healthState: ClinicConnectionHealthState;
+    connectionStable: boolean;
+    inboundHealthy: boolean;
+    lastInboundNotifyAt: string | null;
     qr: string | null;
     hasSavedSession: boolean;
     retryCount: number;
@@ -4688,15 +4886,39 @@ class WhatsAppManager {
     const healthState: ClinicConnectionHealthState =
       this.clinicHealthState.get(doctorId) ??
       (this.isConnected(doctorId) ? 'CONNECTED_HEALTHY' : 'DISCONNECTED');
+    const connectionStable = this.connectionStable.get(doctorId) === true;
+    const inboundHealthy = this.inboundHealthy.get(doctorId) === true;
+    const lastNotifyTs = this.lastInboundNotifyAt.get(doctorId);
+    const lastInboundNotifyAt = lastNotifyTs ? new Date(lastNotifyTs).toISOString() : null;
 
     const isConn = this.isConnected(doctorId);
     if (isConn) {
-      return { status: 'CONNECTED', healthState: 'CONNECTED_HEALTHY', qr: null, hasSavedSession: true, retryCount: 0, maxRetries: 5 };
+      return {
+        status: 'CONNECTED',
+        healthState: 'CONNECTED_HEALTHY',
+        connectionStable,
+        inboundHealthy,
+        lastInboundNotifyAt,
+        qr: null,
+        hasSavedSession: true,
+        retryCount: this.reconnectAttempts.get(doctorId) || 0,
+        maxRetries: 5,
+      };
     }
 
     const qrStr = this.getQR(doctorId);
     if (qrStr) {
-      return { status: 'SCAN_QR', healthState: 'CONNECTING', qr: qrStr, hasSavedSession: false, retryCount: this.reconnectAttempts.get(doctorId) || 0, maxRetries: 5 };
+      return {
+        status: 'SCAN_QR',
+        healthState: 'CONNECTING',
+        connectionStable: false,
+        inboundHealthy: false,
+        lastInboundNotifyAt,
+        qr: qrStr,
+        hasSavedSession: false,
+        retryCount: this.reconnectAttempts.get(doctorId) || 0,
+        maxRetries: 5,
+      };
     }
 
     const retryCount = this.reconnectAttempts.get(doctorId) || 0;
@@ -4706,6 +4928,9 @@ class WhatsAppManager {
       return {
         status: 'CONNECTING',
         healthState: retryCount > 0 ? 'RETRYING' : 'CONNECTING',
+        connectionStable: false,
+        inboundHealthy: false,
+        lastInboundNotifyAt,
         qr: null,
         hasSavedSession: this.hasSavedSession(doctorId),
         retryCount,
@@ -4716,6 +4941,9 @@ class WhatsAppManager {
     return {
       status: 'DISCONNECTED',
       healthState,
+      connectionStable: false,
+      inboundHealthy: false,
+      lastInboundNotifyAt,
       qr: null,
       hasSavedSession: this.hasSavedSession(doctorId),
       retryCount: 0,

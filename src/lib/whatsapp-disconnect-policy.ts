@@ -73,8 +73,9 @@ export function classifyDisconnect(params: {
   isRegistered: boolean;
   attemptNumber: number; // 1-based count of retries for this disconnect cycle
   consecutive515Count?: number;
+  badSessionCount?: number; // Independent persistent count within 30-min fixed episode window
 }): DisconnectDecision {
-  const { statusCode, errorMessage = '', isRegistered, attemptNumber, consecutive515Count = 0 } = params;
+  const { statusCode, errorMessage = '', isRegistered, attemptNumber, consecutive515Count = 0, badSessionCount } = params;
 
   // 0. Unregistered QR pairing session — never auto-reconnect
   if (!isRegistered) {
@@ -209,26 +210,27 @@ export function classifyDisconnect(params: {
     // Exceeded 3 consecutive 515s -> fall through to bounded transient backoff
   }
 
-  // 7. 500 badSession — bounded 3 retries, NEVER auto-delete creds
+  // 7. 500 badSession — 3 retries after initial failure; on 4th total failure within 30-min fixed episode -> DEGRADED, NEVER auto-delete creds
   if (statusCode === DisconnectReason.badSession) {
     const schedule = [30_000, 90_000, 300_000];
     const maxRetries = 3;
-    const exhausted = attemptNumber > maxRetries;
+    const effectiveFailures = badSessionCount ?? attemptNumber;
+    const exhausted = effectiveFailures > maxRetries;
     return {
       action: 'RETRY_BAD_SESSION_500',
       sourceType: 'BAILEYS_ENUM',
       nextState: exhausted ? 'DEGRADED' : 'RETRYING',
       shouldRetry: !exhausted,
       maxRetries,
-      baseDelayMs: exhausted ? 0 : schedule[Math.min(attemptNumber - 1, schedule.length - 1)],
+      baseDelayMs: exhausted ? 0 : schedule[Math.min(Math.max(0, effectiveFailures - 1), schedule.length - 1)],
       refreshWaVersion: false,
       archiveAndClearCreds: false,
       preserveCreds: true,
       urgentOpsAlert: exhausted,
       clinicAlertMessage: exhausted
-        ? 'WhatsApp session experienced repeated decryption/session errors (code 500). Operations has been alerted for controlled recovery.'
+        ? 'WhatsApp session experienced repeated session errors (code 500) within 30 minutes and has been paused in DEGRADED state. Operations has been alerted.'
         : undefined,
-      diagnosticLabel: 'BAILEYS_500_BAD_SESSION',
+      diagnosticLabel: exhausted ? 'BAILEYS_500_BAD_SESSION_LOOP' : 'BAILEYS_500_BAD_SESSION',
     };
   }
 
