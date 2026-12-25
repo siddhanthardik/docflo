@@ -1,16 +1,20 @@
 module.exports = {
   apps: [
     {
-      name: 'gyrex',
+      name: 'docflo',
       script: 'node_modules/tsx/dist/cli.mjs',
       args: 'server.ts',
-      instances: 1, // You can increase this to 'max' for cluster mode if your VPS has multiple cores
+      exec_mode: 'fork',
+      instances: 1, // MUST stay 1 in fork mode — Baileys single-owner process
       autorestart: true,
       watch: false,
+      kill_timeout: 15000,
       max_memory_restart: '1G',
+      log_date_format: 'YYYY-MM-DDTHH:mm:ss.SSSZ',
+      merge_logs: true,
       env: {
         NODE_ENV: 'production',
-        PORT: 3007,
+        PORT: 5008,
       },
     },
   ],

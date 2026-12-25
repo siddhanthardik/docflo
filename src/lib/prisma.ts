@@ -11,10 +11,8 @@ function createPrismaClient() {
   })
 }
 
-// In development, store the client on globalThis to survive hot reloads.
-// In production, always create a fresh instance per worker.
-export const prisma = global.__prisma ?? createPrismaClient()
+// Always cache the PrismaClient singleton on globalThis in both development and production
+// so Next.js route bundles inside the same Node process share one connection pool.
+export const prisma = globalThis.__prisma ?? createPrismaClient()
 
-if (process.env.NODE_ENV !== 'production') {
-  global.__prisma = prisma
-}
+globalThis.__prisma = prisma

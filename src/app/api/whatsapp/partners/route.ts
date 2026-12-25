@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getSessionData } from "@/lib/session";
+import { entitlementGuard } from "@/lib/withEntitlements";
 
 export const dynamic = "force-dynamic";
 
@@ -11,12 +12,15 @@ export interface DiagnosticPartnerItem {
   createdAt?: string;
 }
 
-export async function GET() {
+export async function GET(req: Request) {
   try {
     const { doctorId } = await getSessionData();
     if (!doctorId) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const block = await entitlementGuard(doctorId, req, { module: "WHATSAPP_CRM" });
+    if (block) return block;
 
     const agentConfig = await prisma.aIAgentConfig.findUnique({
       where: { doctorId_agentType: { doctorId, agentType: "APPOINTMENT" } },
@@ -40,6 +44,9 @@ export async function POST(req: Request) {
     if (!doctorId) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const block = await entitlementGuard(doctorId, req, { module: "WHATSAPP_CRM" });
+    if (block) return block;
 
     const body = await req.json();
     const { name, phone } = body;
@@ -112,6 +119,9 @@ export async function DELETE(req: Request) {
     if (!doctorId) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const block = await entitlementGuard(doctorId, req, { module: "WHATSAPP_CRM" });
+    if (block) return block;
 
     const { searchParams } = new URL(req.url);
     const id = searchParams.get("id");
